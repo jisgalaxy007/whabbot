@@ -18,7 +18,14 @@ import http from 'http';
 import { QueueManager } from './queueManager.js';
 import { joinGroup } from './groupManager.js';
 import { generateReport } from './reportManager.js';
-import { extractInviteCodes, getRandomDelay, sleep, formatDate } from './utils.js';
+import {
+  extractInviteCodes,
+  normalizePhoneNumber,
+  extractContactsFromText,
+  getRandomDelay,
+  sleep,
+  formatDate
+} from './utils.js';
 import {
   initDb,
   addLinks,
@@ -143,6 +150,87 @@ let broadcastProgress = {
   startedAt: null
 };
 
+// ---------------------------------------------------------
+// MÓDULO DISPARO EM MASSA NO PRIVADO (PV - LISTA DE CONTACTOS + DDI)
+// ---------------------------------------------------------
+const PV_CONTACTS_PATH = path.join(DATA_DIR, 'pv_contacts.json');
+const PV_MEDIA_PATH = path.join(DATA_DIR, 'pv_media');
+const PV_META_PATH = path.join(DATA_DIR, 'pv_media_meta.json');
+const PV_BATCH_SIZE = 10;
+const PV_PAUSE_MS = 10 * 60 * 1000; // 10 minutos de espera a cada 10 disparos
+
+let pvContactsState = {
+  ddi: '258',
+  fileName: '',
+  rawTokens: [],
+  contacts: [],
+  updatedAt: null
+};
+
+if (fs.existsSync(PV_CONTACTS_PATH)) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(PV_CONTACTS_PATH, 'utf-8'));
+    pvContactsState = { ...pvContactsState, ...raw };
+  } catch (e) {}
+}
+
+function savePvContactsState() {
+  try {
+    fs.writeFileSync(PV_CONTACTS_PATH, JSON.stringify(pvContactsState, null, 2), 'utf-8');
+  } catch (e) {
+    console.error('❌ Erro ao salvar lista de contactos PV:', e.message);
+  }
+}
+
+function getNormalizedPvContacts(ddiOverride = null) {
+  const chosenDdi = String(ddiOverride || pvContactsState.ddi || '258').replace(/\D/g, '') || '258';
+  const sourceList = (pvContactsState.rawTokens && pvContactsState.rawTokens.length > 0)
+    ? pvContactsState.rawTokens
+    : pvContactsState.contacts;
+  const seen = new Set();
+  const result = [];
+  for (const token of sourceList || []) {
+    const norm = normalizePhoneNumber(token, chosenDdi);
+    if (norm && !seen.has(norm)) {
+      seen.add(norm);
+      result.push(norm);
+    }
+  }
+  return { ddi: chosenDdi, contacts: result };
+}
+
+let pvMediaMeta = {
+  hasMedia: false,
+  fileName: '',
+  mimeType: '',
+  mediaType: '',
+  size: 0
+};
+
+if (fs.existsSync(PV_META_PATH)) {
+  try {
+    const raw = fs.readFileSync(PV_META_PATH, 'utf-8');
+    pvMediaMeta = { ...pvMediaMeta, ...JSON.parse(raw) };
+    pvMediaMeta.hasMedia = fs.existsSync(PV_MEDIA_PATH);
+  } catch (e) {}
+}
+
+let isPvBroadcasting = false;
+let abortPvBroadcast = false;
+let pvBroadcastProgress = {
+  active: false,
+  total: 0,
+  current: 0,
+  success: 0,
+  failed: 0,
+  ddi: '258',
+  mediaType: 'text',
+  message: '',
+  isPaused: false,
+  pauseRemainingSeconds: 0,
+  startedAt: null
+};
+
 // Funções auxiliares para inferir tipo e parse de multipart
 function inferMimeAndType(filename, rawMime) {
   let mimeType = (rawMime || '').trim().toLowerCase();
@@ -240,6 +328,102 @@ async function prepareTextMessageWithPreview(text, mentions = []) {
   return msgPayload;
 }
 
+/**
+ * Envia qualquer tipo de conteúdo (texto com link preview, imagem, vídeo, áudio ou documento)
+ * para um JID alvo (grupo ou privado).
+ */
+async function sendUniversalMessage(sock, targetJid, {
+  text = '',
+  mediaBuffer = null,
+  mediaType = null,
+  mimeType = null,
+  fileName = '',
+  mentions = [],
+  quoted = null,
+  urlPreviewPayload = null
+}) {
+  const sendOpts = quoted ? { quoted } : {};
+
+  if (mediaBuffer && mediaType === 'image') {
+    await sock.sendMessage(targetJid, {
+      image: mediaBuffer,
+      caption: text || '',
+      mentions,
+      mimetype: mimeType || 'image/jpeg'
+    }, sendOpts);
+  } else if (mediaBuffer && mediaType === 'video') {
+    await sock.sendMessage(targetJid, {
+      video: mediaBuffer,
+      caption: text || '',
+      mentions,
+      mimetype: mimeType || 'video/mp4'
+    }, sendOpts);
+  } else if (mediaBuffer && mediaType === 'audio') {
+    await sock.sendMessage(targetJid, {
+      audio: mediaBuffer,
+      mimetype: mimeType || 'audio/mp4',
+      ptt: true,
+      mentions
+    }, sendOpts);
+    if (text) {
+      const basePayload = urlPreviewPayload
+        ? { ...urlPreviewPayload, mentions }
+        : await prepareTextMessageWithPreview(text, mentions);
+      await sock.sendMessage(targetJid, basePayload, sendOpts);
+    }
+  } else if (mediaBuffer && mediaType === 'document') {
+    await sock.sendMessage(targetJid, {
+      document: mediaBuffer,
+      caption: text || '',
+      fileName: fileName || 'documento.pdf',
+      mimetype: mimeType || 'application/pdf',
+      mentions
+    }, sendOpts);
+  } else {
+    const basePayload = urlPreviewPayload
+      ? { ...urlPreviewPayload, mentions }
+      : await prepareTextMessageWithPreview(text, mentions);
+    await sock.sendMessage(targetJid, basePayload, sendOpts);
+  }
+}
+
+function getMediaTypeLabel(mediaType) {
+  if (mediaType === 'image') return '🖼️ Imagem';
+  if (mediaType === 'video') return '📹 Vídeo';
+  if (mediaType === 'audio') return '🎵 Áudio';
+  if (mediaType === 'document') return '📄 Documento/PDF';
+  return '📝 Texto';
+}
+
+function inspectMessageMedia(msgContent) {
+  if (!msgContent) return null;
+
+  const img = msgContent.imageMessage || msgContent.viewOnceMessage?.message?.imageMessage || msgContent.viewOnceMessageV2?.message?.imageMessage;
+  if (img) {
+    return { mediaType: 'image', mimeType: img.mimetype || 'image/jpeg', fileName: 'imagem.jpg', dlMsg: { message: { imageMessage: img } } };
+  }
+
+  const vid = msgContent.videoMessage || msgContent.viewOnceMessage?.message?.videoMessage || msgContent.viewOnceMessageV2?.message?.videoMessage;
+  if (vid) {
+    return { mediaType: 'video', mimeType: vid.mimetype || 'video/mp4', fileName: 'video.mp4', dlMsg: { message: { videoMessage: vid } } };
+  }
+
+  const aud = msgContent.audioMessage;
+  if (aud) {
+    return { mediaType: 'audio', mimeType: aud.mimetype || 'audio/mp4', fileName: 'audio.ogg', dlMsg: { message: { audioMessage: aud } } };
+  }
+
+  const doc = msgContent.documentMessage || msgContent.documentWithCaptionMessage?.message?.documentMessage;
+  if (doc) {
+    const fn = doc.fileName || 'documento.pdf';
+    const mt = doc.mimetype || 'application/pdf';
+    const isTextContactDoc = mt.includes('text/plain') || mt.includes('text/csv') || fn.toLowerCase().endsWith('.txt') || fn.toLowerCase().endsWith('.csv');
+    return { mediaType: 'document', mimeType: mt, fileName: fn, isTextContactDoc, dlMsg: { message: { documentMessage: doc } } };
+  }
+
+  return null;
+}
+
 // Função central de divulgação para todos os grupos abertos com menção invisível
 async function executeBroadcast({
   sock,
@@ -294,10 +478,8 @@ async function executeBroadcast({
     return { success: false, error: 'Nenhum grupo aberto encontrado' };
   }
 
-  const mediaLabel = mediaType === 'image' ? '🖼️ Imagem' :
-                     mediaType === 'video' ? '📹 Vídeo' :
-                     mediaType === 'audio' ? '🎵 Áudio' :
-                     mediaType === 'document' ? '📄 Documento/PDF' : '📝 Texto';
+  const mediaLabel = getMediaTypeLabel(mediaType);
+  const urlPreviewPayload = text ? await prepareTextMessageWithPreview(text, []) : null;
 
   broadcastProgress = {
     active: true,
@@ -335,44 +517,15 @@ async function executeBroadcast({
 
     try {
       const participants = group.participants ? group.participants.map(p => p.id) : [];
-
-      if (mediaBuffer && mediaType === 'image') {
-        await sock.sendMessage(group.id, {
-          image: mediaBuffer,
-          caption: text || '',
-          mentions: participants,
-          mimetype: mimeType || 'image/jpeg'
-        });
-      } else if (mediaBuffer && mediaType === 'video') {
-        await sock.sendMessage(group.id, {
-          video: mediaBuffer,
-          caption: text || '',
-          mentions: participants,
-          mimetype: mimeType || 'video/mp4'
-        });
-      } else if (mediaBuffer && mediaType === 'audio') {
-        await sock.sendMessage(group.id, {
-          audio: mediaBuffer,
-          mimetype: mimeType || 'audio/mp4',
-          ptt: true,
-          mentions: participants
-        });
-        if (text) {
-          const textPayload = await prepareTextMessageWithPreview(text, participants);
-          await sock.sendMessage(group.id, textPayload);
-        }
-      } else if (mediaBuffer && mediaType === 'document') {
-        await sock.sendMessage(group.id, {
-          document: mediaBuffer,
-          caption: text || '',
-          fileName: fileName || 'documento.pdf',
-          mimetype: mimeType || 'application/pdf',
-          mentions: participants
-        });
-      } else {
-        const textPayload = await prepareTextMessageWithPreview(text, participants);
-        await sock.sendMessage(group.id, textPayload);
-      }
+      await sendUniversalMessage(sock, group.id, {
+        text,
+        mediaBuffer,
+        mediaType,
+        mimeType,
+        fileName,
+        mentions: participants,
+        urlPreviewPayload
+      });
 
       sucessos++;
       broadcastProgress.success = sucessos;
@@ -404,6 +557,201 @@ async function executeBroadcast({
   }
 
   return { success: true, total: openGroups.length, sucessos, falhas };
+}
+
+// Função central de disparo em massa no Privado (PV) para lista de contactos com DDI + pausa de 10 min a cada 10 disparos
+async function executePvBroadcast({
+  sock,
+  text = '',
+  ddi = '',
+  contacts = null,
+  mediaBuffer = null,
+  mediaType = null,
+  mimeType = null,
+  fileName = '',
+  fromJid = null
+}) {
+  if (isPvBroadcasting) {
+    if (fromJid) {
+      await sock.sendMessage(fromJid, {
+        text: `⚠️ Já existe um disparo PV em andamento (${pvBroadcastProgress.current}/${pvBroadcastProgress.total}). Use \`!pararpv\` para cancelar.`
+      });
+    }
+    return { success: false, error: 'Disparo PV já em andamento' };
+  }
+
+  if (!sock || !isConnected) {
+    if (fromJid) {
+      await sock.sendMessage(fromJid, { text: '⚠️ WhatsApp não está conectado no momento.' });
+    }
+    return { success: false, error: 'WhatsApp desconectado' };
+  }
+
+  const chosenDdi = String(ddi || pvContactsState.ddi || '258').replace(/\D/g, '') || '258';
+  const rawList = Array.isArray(contacts) && contacts.length > 0
+    ? contacts
+    : getNormalizedPvContacts(chosenDdi).contacts;
+
+  const normalizedContacts = [];
+  const seen = new Set();
+  for (const item of rawList) {
+    const norm = normalizePhoneNumber(item, chosenDdi);
+    if (norm && !seen.has(norm)) {
+      seen.add(norm);
+      normalizedContacts.push(norm);
+    }
+  }
+
+  if (normalizedContacts.length === 0) {
+    if (fromJid) {
+      await sock.sendMessage(fromJid, {
+        text: `⚠️ Nenhum contacto válido encontrado.\nEnvie um arquivo \`.txt\` ou \`.csv\` com legenda \`!contatospv ${chosenDdi}\` ou carregue na Dashboard Web.`
+      });
+    }
+    return { success: false, error: 'Nenhum contacto na lista PV' };
+  }
+
+  isPvBroadcasting = true;
+  abortPvBroadcast = false;
+
+  const mediaLabel = getMediaTypeLabel(mediaType);
+  const urlPreviewPayload = text ? await prepareTextMessageWithPreview(text, []) : null;
+
+  pvBroadcastProgress = {
+    active: true,
+    total: normalizedContacts.length,
+    current: 0,
+    success: 0,
+    failed: 0,
+    ddi: chosenDdi,
+    mediaType: mediaType || 'text',
+    message: text || '',
+    isPaused: false,
+    pauseRemainingSeconds: 0,
+    startedAt: new Date().toISOString()
+  };
+
+  if (fromJid) {
+    await sock.sendMessage(fromJid, {
+      text: `🚀 *Iniciando Disparo em Massa no Privado (PV)!*\n\n` +
+            `• Tipo: *${mediaLabel}*\n` +
+            `• DDI aplicado: *+${chosenDdi}*\n` +
+            `• Total de contactos: *${normalizedContacts.length}*\n` +
+            `• Regra Anti-Ban: *10 minutos de espera a cada ${PV_BATCH_SIZE} disparos*\n\n` +
+            `_Use \`!pararpv\` caso deseje interromper a qualquer momento._`
+    });
+  }
+
+  let sucessos = 0;
+  let falhas = 0;
+  let sentSincePause = 0;
+
+  for (let i = 0; i < normalizedContacts.length; i++) {
+    if (abortPvBroadcast) {
+      console.log('🛑 [Disparo PV] Cancelado pelo usuário.');
+      break;
+    }
+
+    const phone = normalizedContacts[i];
+    pvBroadcastProgress.current = i + 1;
+    let targetJid = `${phone}@s.whatsapp.net`;
+
+    try {
+      // Verifica e resolve o JID oficial no WhatsApp quando possível
+      let isRegistered = true;
+      try {
+        const waCheck = await sock.onWhatsApp(targetJid);
+        if (Array.isArray(waCheck) && waCheck.length > 0) {
+          if (waCheck[0].exists === false) {
+            isRegistered = false;
+          } else if (waCheck[0].jid) {
+            targetJid = waCheck[0].jid;
+          }
+        }
+      } catch (checkErr) {
+        // Caso onWhatsApp falhe por rede, prossegue com o JID padrão
+      }
+
+      if (!isRegistered) {
+        falhas++;
+        pvBroadcastProgress.failed = falhas;
+        console.log(`⏭️ [Disparo PV] (${i + 1}/${normalizedContacts.length}) +${phone} não possui WhatsApp.`);
+      } else {
+        await sendUniversalMessage(sock, targetJid, {
+          text,
+          mediaBuffer,
+          mediaType,
+          mimeType,
+          fileName,
+          mentions: [],
+          urlPreviewPayload
+        });
+
+        sucessos++;
+        sentSincePause++;
+        pvBroadcastProgress.success = sucessos;
+        console.log(`👤 [Disparo PV] (${i + 1}/${normalizedContacts.length}) Enviado para +${phone}`);
+      }
+    } catch (e) {
+      falhas++;
+      pvBroadcastProgress.failed = falhas;
+      console.error(`❌ [Disparo PV] Falha ao enviar para +${phone}: ${e.message}`);
+    }
+
+    // Se ainda restam contactos para enviar e não foi abortado
+    if (i < normalizedContacts.length - 1 && !abortPvBroadcast) {
+      if (sentSincePause >= PV_BATCH_SIZE) {
+        sentSincePause = 0;
+        const totalWaitSec = Math.floor(PV_PAUSE_MS / 1000);
+        pvBroadcastProgress.isPaused = true;
+        pvBroadcastProgress.pauseRemainingSeconds = totalWaitSec;
+
+        console.log(`⏸️ [Disparo PV] ${PV_BATCH_SIZE} disparos atingidos. Pausando por 10 minutos antes do próximo lote...`);
+        if (fromJid) {
+          try {
+            await sock.sendMessage(fromJid, {
+              text: `⏸️ *Pausa Anti-Ban de 10 minutos*\n\n• Progresso: *${i + 1}/${normalizedContacts.length}* (${sucessos} enviados, ${falhas} falhas)\n• Retomando os próximos ${PV_BATCH_SIZE} disparos em 10 minutos...`
+            });
+          } catch (e) {}
+        }
+
+        for (let sec = totalWaitSec; sec > 0; sec--) {
+          if (abortPvBroadcast) break;
+          pvBroadcastProgress.pauseRemainingSeconds = sec;
+          await sleep(1000);
+        }
+
+        pvBroadcastProgress.isPaused = false;
+        pvBroadcastProgress.pauseRemainingSeconds = 0;
+      } else {
+        // Pequeno delay aleatório entre 4 e 7 segundos dentro do lote de 10
+        const innerDelay = Math.floor(Math.random() * 3000) + 4000;
+        for (let ms = 0; ms < innerDelay && !abortPvBroadcast; ms += 500) {
+          await sleep(500);
+        }
+      }
+    }
+  }
+
+  isPvBroadcasting = false;
+  pvBroadcastProgress.active = false;
+  pvBroadcastProgress.isPaused = false;
+  pvBroadcastProgress.pauseRemainingSeconds = 0;
+
+  if (fromJid) {
+    try {
+      await sock.sendMessage(fromJid, {
+        text: `${abortPvBroadcast ? '🛑 *Disparo PV Cancelado*' : '✅ *Disparo PV Concluído!*'}\n\n` +
+              `• Tipo: *${mediaLabel}*\n` +
+              `• DDI aplicado: *+${chosenDdi}*\n` +
+              `• ✅ Sucessos: *${sucessos}*\n` +
+              `• ❌ Falhas / Sem WhatsApp: *${falhas}*\n` +
+              `• 📊 Total da lista: *${normalizedContacts.length}*`
+      });
+    } catch (e) {}
+  }
+
+  return { success: true, total: normalizedContacts.length, sucessos, falhas };
 }
 
 // Função para gerar variações únicas com emojis aleatórios (evita detecção de spam pelo WhatsApp)
@@ -679,6 +1027,8 @@ const server = http.createServer(async (req, res) => {
         } catch (e) {}
       }
 
+      const pvNorm = getNormalizedPvContacts();
+
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
@@ -693,6 +1043,16 @@ const server = http.createServer(async (req, res) => {
           isBroadcasting,
           broadcastProgress,
           divulgarMedia: divulgarMediaMeta,
+          isPvBroadcasting,
+          pvBroadcastProgress,
+          pvMedia: pvMediaMeta,
+          pvContacts: {
+            ddi: pvNorm.ddi,
+            total: pvNorm.contacts.length,
+            fileName: pvContactsState.fileName || '',
+            preview: pvNorm.contacts.slice(0, 5),
+            updatedAt: pvContactsState.updatedAt || null
+          },
           isProcessing,
           isScheduledWaitActive: queueManager.isScheduledWaitActive(),
           nextScheduledRun: queueManager.getNextScheduledRun(),
@@ -827,6 +1187,186 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // Endpoint: POST /api/pv/contacts — Upload de arquivo de contactos (.txt/.csv) ou texto com DDI
+    if (pathname === '/api/pv/contacts' && method === 'POST') {
+      const contentType = req.headers['content-type'] || '';
+      const chunks = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        try {
+          const body = Buffer.concat(chunks);
+          let rawText = '';
+          let fileName = 'contatos.txt';
+          let ddi = pvContactsState.ddi || '258';
+
+          if (contentType.includes('multipart/form-data')) {
+            const parsed = parseMultipartBuffer(body, contentType);
+            if (!parsed || !parsed.fileData || parsed.fileData.length === 0) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ success: false, error: 'Nenhum arquivo de contactos válido encontrado.' }));
+              return;
+            }
+            rawText = parsed.fileData.toString('utf-8');
+            fileName = parsed.filename || 'contatos.txt';
+            if (parsed.fields && parsed.fields.ddi) {
+              ddi = String(parsed.fields.ddi).replace(/\D/g, '') || ddi;
+            }
+          } else {
+            const json = JSON.parse(body.toString('utf-8') || '{}');
+            rawText = String(json.text || '');
+            if (json.fileName) fileName = json.fileName;
+            if (json.ddi) ddi = String(json.ddi).replace(/\D/g, '') || ddi;
+          }
+
+          const { rawTokens, contacts } = extractContactsFromText(rawText, ddi);
+          if (contacts.length === 0) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ success: false, error: 'Nenhum número de contacto válido encontrado no arquivo.' }));
+            return;
+          }
+
+          pvContactsState = {
+            ddi,
+            fileName,
+            rawTokens,
+            contacts,
+            updatedAt: new Date().toISOString()
+          };
+          savePvContactsState();
+
+          console.log(`👤 [Disparo PV] Lista carregada: ${contacts.length} contactos (DDI +${ddi}) de "${fileName}"`);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            success: true,
+            ddi,
+            total: contacts.length,
+            fileName,
+            preview: contacts.slice(0, 5)
+          }));
+        } catch (err) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
+    // Endpoint: POST /api/pv/contacts/ddi — Atualiza DDI padrão e renormaliza contactos existentes
+    if (pathname === '/api/pv/contacts/ddi' && method === 'POST') {
+      let bodyText = '';
+      req.on('data', chunk => { bodyText += chunk.toString(); });
+      req.on('end', () => {
+        try {
+          const json = JSON.parse(bodyText || '{}');
+          const newDdi = String(json.ddi || '').replace(/\D/g, '');
+          if (!newDdi || newDdi.length > 4) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ success: false, error: 'DDI inválido (ex: 258, 55, 351).' }));
+            return;
+          }
+
+          const updated = getNormalizedPvContacts(newDdi);
+          pvContactsState.ddi = updated.ddi;
+          pvContactsState.contacts = updated.contacts;
+          pvContactsState.updatedAt = new Date().toISOString();
+          savePvContactsState();
+
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            success: true,
+            ddi: updated.ddi,
+            total: updated.contacts.length,
+            preview: updated.contacts.slice(0, 5)
+          }));
+        } catch (err) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
+    // Endpoint: DELETE /api/pv/contacts — Limpa lista de contactos PV
+    if (pathname === '/api/pv/contacts' && method === 'DELETE') {
+      try {
+        if (fs.existsSync(PV_CONTACTS_PATH)) fs.unlinkSync(PV_CONTACTS_PATH);
+        pvContactsState = {
+          ddi: pvContactsState.ddi || '258',
+          fileName: '',
+          rawTokens: [],
+          contacts: [],
+          updatedAt: null
+        };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true, message: 'Lista de contactos PV removida.' }));
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: err.message }));
+      }
+      return;
+    }
+
+    // Endpoint: POST /api/pv/media — Upload de mídia para Disparo PV
+    if (pathname === '/api/pv/media' && method === 'POST') {
+      const contentType = req.headers['content-type'] || '';
+      if (!contentType.includes('multipart/form-data')) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: 'Envie o arquivo como multipart/form-data' }));
+        return;
+      }
+
+      const chunks = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        try {
+          const body = Buffer.concat(chunks);
+          const parsed = parseMultipartBuffer(body, contentType);
+
+          if (!parsed || !parsed.fileData || parsed.fileData.length === 0) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ success: false, error: 'Nenhum arquivo válido encontrado no envio' }));
+            return;
+          }
+
+          const { mimeType, mediaType } = inferMimeAndType(parsed.filename, parsed.mimeType);
+
+          fs.writeFileSync(PV_MEDIA_PATH, parsed.fileData);
+          pvMediaMeta = {
+            hasMedia: true,
+            fileName: parsed.filename,
+            mimeType: mimeType,
+            mediaType: mediaType,
+            size: parsed.fileData.length
+          };
+          fs.writeFileSync(PV_META_PATH, JSON.stringify(pvMediaMeta, null, 2));
+
+          console.log(`👤 [Disparo PV] Mídia carregada: ${parsed.filename} (${mimeType} - ${mediaType}, ${parsed.fileData.length} bytes)`);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: true, size: parsed.fileData.length, meta: pvMediaMeta }));
+        } catch (err) {
+          console.error('❌ Erro ao salvar mídia do disparo PV:', err.message);
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: false, error: err.message }));
+        }
+      });
+      return;
+    }
+
+    // Endpoint: DELETE /api/pv/media — Remove mídia do Disparo PV
+    if (pathname === '/api/pv/media' && method === 'DELETE') {
+      try {
+        if (fs.existsSync(PV_MEDIA_PATH)) fs.unlinkSync(PV_MEDIA_PATH);
+        if (fs.existsSync(PV_META_PATH)) fs.unlinkSync(PV_META_PATH);
+        pvMediaMeta = { hasMedia: false, fileName: '', mimeType: '', mediaType: '', size: 0 };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true, message: 'Mídia do disparo PV removida com sucesso' }));
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: false, error: err.message }));
+      }
+      return;
+    }
+
     // Endpoint REST API: POST /api/trigger (Ações da Dashboard)
     if (pathname === '/api/trigger' && method === 'POST') {
       let bodyText = '';
@@ -911,6 +1451,74 @@ const server = http.createServer(async (req, res) => {
             console.log('🛑 [API] Cancelamento de divulgação solicitado via dashboard.');
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ success: true, message: 'Divulgação cancelada' }));
+            return;
+          }
+          if (body.action === 'broadcastPv') {
+            if (!globalSock || !isConnected) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ success: false, error: 'WhatsApp desconectado' }));
+              return;
+            }
+            if (isPvBroadcasting) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ success: false, error: 'Já existe um disparo PV em andamento' }));
+              return;
+            }
+
+            const chosenDdi = String(body.ddi || pvContactsState.ddi || '258').replace(/\D/g, '') || '258';
+            const norm = getNormalizedPvContacts(chosenDdi);
+            if (norm.contacts.length === 0) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ success: false, error: 'Carregue primeiro um arquivo de contactos (.txt ou .csv).' }));
+              return;
+            }
+
+            const msgTexto = (body.msg || '').trim();
+            let mediaBuf = null;
+            if (pvMediaMeta.hasMedia && fs.existsSync(PV_MEDIA_PATH)) {
+              mediaBuf = fs.readFileSync(PV_MEDIA_PATH);
+            }
+
+            if (!msgTexto && !mediaBuf) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ success: false, error: 'Insira uma mensagem ou anexe uma mídia para disparar no PV' }));
+              return;
+            }
+
+            // Atualiza DDI selecionado
+            pvContactsState.ddi = chosenDdi;
+            pvContactsState.contacts = norm.contacts;
+            savePvContactsState();
+
+            setImmediate(() => {
+              executePvBroadcast({
+                sock: globalSock,
+                text: msgTexto,
+                ddi: chosenDdi,
+                contacts: norm.contacts,
+                mediaBuffer: mediaBuf,
+                mediaType: pvMediaMeta.mediaType,
+                mimeType: pvMediaMeta.mimeType,
+                fileName: pvMediaMeta.fileName
+              });
+            });
+
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+              success: true,
+              message: `Disparo PV iniciado para ${norm.contacts.length} contactos (DDI +${chosenDdi})!`
+            }));
+            return;
+          }
+          if (body.action === 'stopPvBroadcast') {
+            abortPvBroadcast = true;
+            isPvBroadcasting = false;
+            pvBroadcastProgress.active = false;
+            pvBroadcastProgress.isPaused = false;
+            pvBroadcastProgress.pauseRemainingSeconds = 0;
+            console.log('🛑 [API] Cancelamento de disparo PV solicitado via dashboard.');
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ success: true, message: 'Disparo PV cancelado' }));
             return;
           }
           if (body.action === 'resetSession') {
@@ -1270,6 +1878,78 @@ const server = http.createServer(async (req, res) => {
       </div>
     </div>
 
+    <!-- PAINEL DE DISPARO EM MASSA NO PRIVADO (PV - LISTA DE CONTACTOS COM DDI + PAUSA 10 MIN / 10 DISPAROS) -->
+    <div class="panel-card" style="margin-bottom: 1.5rem; border: 1px solid rgba(83, 189, 235, 0.4);">
+      <div class="panel-header-title">
+        <span>👤 Disparo em Massa no Privado (PV - Lista de Contactos + DDI)</span>
+        <span id="pv-contacts-badge" class="badge badge-info" style="font-size:0.75rem;">0 contactos carregados</span>
+      </div>
+
+      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 1.5rem; align-items: start;">
+        <div>
+          <div style="display: flex; gap: 10px; align-items: flex-end; margin-bottom: 0.75rem;">
+            <div style="flex: 0 0 140px;">
+              <label style="font-size: 0.82rem; color: var(--wa-text-muted); font-weight: 700; display: block; margin-bottom: 6px;">DDI Padrão (ex: 258):</label>
+              <input id="pv-ddi" type="text" value="258" placeholder="258" style="width: 100%; background: var(--wa-card-inner); border: 1px solid var(--wa-border); border-radius: 8px; color: var(--wa-text); padding: 9px 12px; font-size: 0.92rem; font-weight: 700; outline: none;">
+            </div>
+            <button id="btn-apply-pv-ddi" type="button" class="btn-sec" style="padding: 9px 14px;">🌍 Aplicar DDI</button>
+            <button id="btn-clear-pv-contacts" type="button" class="btn-danger" style="padding: 9px 12px; margin-left: auto;">🗑️ Limpar Lista</button>
+          </div>
+
+          <label style="font-size: 0.82rem; color: var(--wa-text-muted); font-weight: 700; display: block; margin-bottom: 6px;">📋 Carregar Lista de Contactos (.txt ou .csv):</label>
+          <div id="pv-contacts-upload-area" style="border: 2px dashed var(--wa-border); border-radius: 10px; padding: 12px; text-align: center; cursor: pointer; margin-bottom: 0.75rem; transition: border-color 0.2s;" onclick="document.getElementById('pv-contacts-input').click()">
+            <div id="pv-contacts-upload-label" style="color: var(--wa-text-muted); font-size: 0.84rem;">📄 Clique para enviar arquivo .txt ou .csv com os números</div>
+            <input id="pv-contacts-input" type="file" accept=".txt,.csv,text/plain,text/csv" style="display:none">
+          </div>
+
+          <div id="pv-contacts-summary" style="display: none; background: rgba(83, 189, 235, 0.12); border: 1px solid rgba(83, 189, 235, 0.3); border-radius: 8px; padding: 8px 12px; margin-bottom: 0.75rem; font-size: 0.8rem; color: var(--wa-blue);">
+            ✅ Lista pronta
+          </div>
+
+          <label style="font-size: 0.82rem; color: var(--wa-text-muted); font-weight: 700; display: block; margin-bottom: 6px;">Mensagem ou Legenda do Disparo PV:</label>
+          <textarea id="pv-msg" style="height: 95px; margin-bottom: 0.5rem;" placeholder="Digite aqui a mensagem ou legenda para enviar aos contactos no PV..."></textarea>
+        </div>
+
+        <div>
+          <label style="font-size: 0.82rem; color: var(--wa-text-muted); font-weight: 700; display: block; margin-bottom: 6px;">📎 Anexar Mídia para PV (Imagem, Vídeo, Áudio, PDF, etc.):</label>
+          <div id="pv-upload-area" style="border: 2px dashed var(--wa-border); border-radius: 10px; padding: 14px; text-align: center; cursor: pointer; margin-bottom: 0.75rem; transition: border-color 0.2s;" onclick="document.getElementById('pv-media-input').click()">
+            <div id="pv-upload-label" style="color: var(--wa-text-muted); font-size: 0.85rem;">📂 Clique para selecionar qualquer mídia (Imagem, Vídeo, Áudio, PDF)</div>
+            <input id="pv-media-input" type="file" accept="*" style="display:none">
+          </div>
+
+          <div id="pv-media-bar" style="display:none; background: rgba(83, 189, 235, 0.12); border: 1px solid rgba(83, 189, 235, 0.3); border-radius: 8px; padding: 8px 12px; margin-bottom: 0.75rem; align-items: center; justify-content: space-between;">
+            <span id="pv-media-text" style="font-size:0.82rem; color:var(--wa-blue);">✅ Mídia anexada</span>
+            <button id="btn-remove-pv-media" style="background: rgba(234,0,56,0.2); border: 1px solid rgba(234,0,56,0.4); color: #f87171; padding: 3px 10px; border-radius: 6px; cursor: pointer; font-size: 0.8rem;">🗑️ Remover Mídia</button>
+          </div>
+
+          <p style="font-size: 0.8rem; color: var(--wa-text-muted); line-height: 1.5; margin-bottom: 10px;">
+            • <b>DDI Automático:</b> Números que não comecem com o DDI recebem o código automaticamente (ex: <code>841234567</code> → <code>258841234567</code>).<br>
+            • <b>Pausa Anti-Ban:</b> Espera obrigatória de <b>10 minutos a cada 10 disparos</b>!<br>
+            • <b>Link Preview:</b> Links enviados geram cartão clicável automático.
+          </p>
+
+          <div class="btn-group" style="margin-top: 5px;">
+            <button id="btn-start-pv-broadcast" style="flex: 1;">👤 Disparar no PV Agora</button>
+            <button id="btn-stop-pv-broadcast" class="btn-danger" style="display: none;">🛑 Cancelar Disparo PV</button>
+          </div>
+
+          <!-- Barra de Progresso ao Vivo PV -->
+          <div id="pv-prog-box" style="display: none; margin-top: 10px;">
+            <div style="display:flex; justify-content:space-between; font-size:0.8rem; color:var(--wa-text-muted);">
+              <span id="pv-prog-text">Progresso do disparo PV...</span>
+              <span id="pv-prog-pct">0%</span>
+            </div>
+            <div class="progress-bar-wrap">
+              <div id="pv-prog-fill" class="progress-bar-fill" style="background: var(--wa-blue);"></div>
+            </div>
+            <div id="pv-pause-alert" style="display: none; margin-top: 6px; font-size: 0.8rem; color: var(--wa-yellow); font-weight: 700;">
+              ⏸️ Aguardando pausa anti-ban de 10 minutos...
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- AUTO-RESPONDER INTELIGENTE -->
     <div class="panel-card" style="margin-bottom: 1.5rem;">
       <div class="panel-header-title">
@@ -1347,7 +2027,7 @@ const server = http.createServer(async (req, res) => {
 
     // Proteção contra sobrescrita durante digitação do usuário
     const userEditingSet = new Set();
-    ['autoresp-msg', 'autoresp-mode', 'links-input', 'divulgar-msg'].forEach(id => {
+    ['autoresp-msg', 'autoresp-mode', 'links-input', 'divulgar-msg', 'pv-msg', 'pv-ddi'].forEach(id => {
       const el = document.getElementById(id);
       if (el) {
         el.addEventListener('focus', () => userEditingSet.add(id));
@@ -1437,6 +2117,69 @@ const server = http.createServer(async (req, res) => {
             progBox.style.display = 'none';
             btnStartBcast.style.display = 'inline-flex';
             btnStopBcast.style.display = 'none';
+          }
+
+          // Status de Contactos PV + DDI
+          const pvContacts = d.pvContacts || {};
+          const pvDdiInput = document.getElementById('pv-ddi');
+          if (pvDdiInput && document.activeElement !== pvDdiInput && !userEditingSet.has('pv-ddi') && pvContacts.ddi) {
+            pvDdiInput.value = pvContacts.ddi;
+          }
+          const pvBadge = document.getElementById('pv-contacts-badge');
+          const pvSummary = document.getElementById('pv-contacts-summary');
+          if (pvBadge) {
+            pvBadge.innerText = (pvContacts.total || 0) + ' contactos (DDI +' + (pvContacts.ddi || '258') + ')';
+          }
+          if (pvSummary) {
+            if ((pvContacts.total || 0) > 0) {
+              pvSummary.style.display = 'block';
+              const prevList = (pvContacts.preview || []).map(p => '+' + p).join(', ');
+              pvSummary.innerHTML = '✅ <b>' + pvContacts.total + '</b> contactos (' + (pvContacts.fileName || 'lista') + ') — Ex: <code>' + prevList + '</code>';
+            } else {
+              pvSummary.style.display = 'none';
+            }
+          }
+
+          // Status da Mídia PV
+          const pvBar = document.getElementById('pv-media-bar');
+          const pvText = document.getElementById('pv-media-text');
+          const pvMedia = d.pvMedia || {};
+          if (pvBar && pvText) {
+            if (pvMedia.hasMedia) {
+              pvBar.style.display = 'flex';
+              pvText.textContent = '✅ Mídia: ' + (pvMedia.fileName || 'arquivo') + ' (' + (pvMedia.mimeType || 'mídia') + ')';
+            } else {
+              pvBar.style.display = 'none';
+            }
+          }
+
+          // Status do Progresso do Disparo PV
+          const pvProgBox = document.getElementById('pv-prog-box');
+          const btnStartPv = document.getElementById('btn-start-pv-broadcast');
+          const btnStopPv = document.getElementById('btn-stop-pv-broadcast');
+          const pvPauseAlert = document.getElementById('pv-pause-alert');
+          if (d.isPvBroadcasting && d.pvBroadcastProgress?.active) {
+            pvProgBox.style.display = 'block';
+            btnStartPv.style.display = 'none';
+            btnStopPv.style.display = 'inline-flex';
+            const pp = d.pvBroadcastProgress;
+            const pct = pp.total > 0 ? Math.round((pp.current / pp.total) * 100) : 0;
+            document.getElementById('pv-prog-pct').innerText = pct + '%';
+            document.getElementById('pv-prog-fill').style.width = pct + '%';
+            document.getElementById('pv-prog-text').innerText = 'Enviando ' + pp.current + '/' + pp.total + ' (' + pp.success + ' sucessos, ' + pp.failed + ' falhas)...';
+            if (pp.isPaused && pvPauseAlert) {
+              const mins = String(Math.floor((pp.pauseRemainingSeconds || 0) / 60)).padStart(2, '0');
+              const secs = String((pp.pauseRemainingSeconds || 0) % 60).padStart(2, '0');
+              pvPauseAlert.style.display = 'block';
+              pvPauseAlert.innerText = '⏸️ Pausa anti-ban (10 min a cada 10 envios) — retomando em ' + mins + ':' + secs + '...';
+            } else if (pvPauseAlert) {
+              pvPauseAlert.style.display = 'none';
+            }
+          } else {
+            pvProgBox.style.display = 'none';
+            btnStartPv.style.display = 'inline-flex';
+            btnStopPv.style.display = 'none';
+            if (pvPauseAlert) pvPauseAlert.style.display = 'none';
           }
 
           // QR Code & Status de Conexão
@@ -1769,6 +2512,186 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    // ── Disparo em Massa no Privado (PV - Lista de Contactos + DDI) ──
+    const pvContactsInput = document.getElementById('pv-contacts-input');
+    const pvContactsArea = document.getElementById('pv-contacts-upload-area');
+    const pvContactsLabel = document.getElementById('pv-contacts-upload-label');
+    if (pvContactsInput) {
+      pvContactsInput.addEventListener('change', async () => {
+        const file = pvContactsInput.files[0];
+        if (!file) return;
+        const ddiVal = (document.getElementById('pv-ddi').value || '258').replace(/\\D/g, '') || '258';
+        pvContactsLabel.textContent = '⏳ Processando ' + file.name + '...';
+        pvContactsArea.style.borderColor = '#ffbc11';
+        const formData = new FormData();
+        formData.append('ddi', ddiVal);
+        formData.append('contacts', file, file.name);
+        try {
+          const res = await fetch('/api/pv/contacts', { method: 'POST', body: formData });
+          const d = await res.json();
+          if (d.success) {
+            pvContactsLabel.textContent = '✅ ' + d.total + ' contactos carregados de ' + file.name + '!';
+            pvContactsArea.style.borderColor = '#53bdeb';
+            showToast('📋 ' + d.total + ' contactos prontos com DDI +' + d.ddi + '!');
+            updateStatus();
+          } else {
+            pvContactsLabel.textContent = '❌ ' + (d.error || 'Arquivo inválido');
+            pvContactsArea.style.borderColor = '#ea0038';
+            showToast('❌ ' + (d.error || 'Erro ao carregar contactos'));
+          }
+        } catch (e) {
+          pvContactsLabel.textContent = '❌ Erro de rede ao enviar arquivo.';
+          pvContactsArea.style.borderColor = '#ea0038';
+          showToast('Erro ao carregar lista de contactos!');
+        }
+      });
+    }
+
+    const btnApplyPvDdi = document.getElementById('btn-apply-pv-ddi');
+    if (btnApplyPvDdi) {
+      btnApplyPvDdi.addEventListener('click', async () => {
+        const ddiVal = (document.getElementById('pv-ddi').value || '').replace(/\\D/g, '');
+        if (!ddiVal || ddiVal.length > 4) {
+          showToast('⚠️ Informe um DDI válido (ex: 258, 55, 351)!');
+          return;
+        }
+        try {
+          const res = await fetch('/api/pv/contacts/ddi', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ddi: ddiVal })
+          });
+          const d = await res.json();
+          if (d.success) {
+            userEditingSet.delete('pv-ddi');
+            showToast('🌍 DDI +' + d.ddi + ' aplicado em ' + d.total + ' contactos!');
+            updateStatus();
+          } else {
+            showToast('❌ ' + (d.error || 'Erro ao aplicar DDI'));
+          }
+        } catch (e) { showToast('Erro ao aplicar DDI'); }
+      });
+    }
+
+    const btnClearPvContacts = document.getElementById('btn-clear-pv-contacts');
+    if (btnClearPvContacts) {
+      btnClearPvContacts.addEventListener('click', async () => {
+        if (!confirm('Deseja limpar a lista de contactos do disparo PV?')) return;
+        try {
+          const res = await fetch('/api/pv/contacts', { method: 'DELETE' });
+          const d = await res.json();
+          if (d.success) {
+            pvContactsArea.style.borderColor = 'var(--wa-border)';
+            pvContactsLabel.textContent = '📄 Clique para enviar arquivo .txt ou .csv com os números';
+            if (pvContactsInput) pvContactsInput.value = '';
+            showToast('🗑️ Lista de contactos PV limpa!');
+            updateStatus();
+          }
+        } catch (e) { showToast('Erro ao limpar contactos'); }
+      });
+    }
+
+    const pvMediaInput = document.getElementById('pv-media-input');
+    const pvMediaArea = document.getElementById('pv-upload-area');
+    const pvMediaLabel = document.getElementById('pv-upload-label');
+    if (pvMediaInput) {
+      pvMediaInput.addEventListener('change', async () => {
+        const file = pvMediaInput.files[0];
+        if (!file) return;
+        if (file.size > 100 * 1024 * 1024) { showToast('⚠️ Arquivo deve ter no máximo 100MB!'); return; }
+        pvMediaLabel.textContent = '⏳ Enviando ' + file.name + '...';
+        pvMediaArea.style.borderColor = '#ffbc11';
+        const formData = new FormData();
+        formData.append('media', file, file.name);
+        try {
+          const res = await fetch('/api/pv/media', { method: 'POST', body: formData });
+          const d = await res.json();
+          if (d.success) {
+            pvMediaLabel.textContent = '✅ ' + file.name + ' anexado! Clique para trocar.';
+            pvMediaArea.style.borderColor = '#53bdeb';
+            document.getElementById('pv-media-bar').style.display = 'flex';
+            document.getElementById('pv-media-text').textContent = '✅ Mídia: ' + file.name;
+            showToast('📎 Mídia ' + file.name + ' anexada para PV!');
+          } else {
+            pvMediaLabel.textContent = '❌ Erro ao carregar. Tente novamente.';
+            pvMediaArea.style.borderColor = '#ea0038';
+            showToast('Erro: ' + (d.error || 'falha no upload'));
+          }
+        } catch (e) {
+          pvMediaLabel.textContent = '❌ Erro de rede. Tente novamente.';
+          pvMediaArea.style.borderColor = '#ea0038';
+          showToast('Erro ao enviar arquivo!');
+        }
+      });
+    }
+
+    const btnRemovePvMedia = document.getElementById('btn-remove-pv-media');
+    if (btnRemovePvMedia) {
+      btnRemovePvMedia.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        try {
+          const res = await fetch('/api/pv/media', { method: 'DELETE' });
+          const d = await res.json();
+          if (d.success) {
+            document.getElementById('pv-media-bar').style.display = 'none';
+            pvMediaArea.style.borderColor = 'var(--wa-border)';
+            pvMediaLabel.textContent = '📂 Clique para selecionar qualquer mídia (Imagem, Vídeo, Áudio, PDF)';
+            if (pvMediaInput) pvMediaInput.value = '';
+            showToast('🗑️ Mídia do disparo PV removida!');
+          }
+        } catch (e) { showToast('Erro ao remover mídia'); }
+      });
+    }
+
+    const btnStartPvBcast = document.getElementById('btn-start-pv-broadcast');
+    if (btnStartPvBcast) {
+      btnStartPvBcast.addEventListener('click', async () => {
+        const msg = document.getElementById('pv-msg').value.trim();
+        const ddi = (document.getElementById('pv-ddi').value || '258').replace(/\\D/g, '') || '258';
+        const hasMedia = document.getElementById('pv-media-bar').style.display !== 'none';
+
+        if (!msg && !hasMedia) {
+          showToast('⚠️ Escreva uma mensagem ou anexe uma mídia para disparar no PV!');
+          return;
+        }
+
+        if (!confirm('Iniciar disparo em massa no PV com DDI +' + ddi + ' e pausa de 10 minutos a cada 10 disparos?')) return;
+
+        try {
+          const res = await fetch('/api/trigger', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'broadcastPv', msg, ddi })
+          });
+          const d = await res.json();
+          if (d.success) {
+            showToast('🚀 ' + (d.message || 'Disparo PV iniciado!'));
+            updateStatus();
+          } else {
+            showToast('❌ ' + (d.error || 'Erro ao iniciar disparo PV'));
+          }
+        } catch (e) { showToast('Erro ao iniciar disparo PV'); }
+      });
+    }
+
+    const btnStopPvBcast = document.getElementById('btn-stop-pv-broadcast');
+    if (btnStopPvBcast) {
+      btnStopPvBcast.addEventListener('click', async () => {
+        try {
+          const res = await fetch('/api/trigger', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'stopPvBroadcast' })
+          });
+          const d = await res.json();
+          if (d.success) {
+            showToast('🛑 Disparo PV cancelado!');
+            updateStatus();
+          }
+        } catch (e) { showToast('Erro ao cancelar disparo PV'); }
+      });
+    }
+
     // ── Auto-Responder Media / File Upload Handling ──
     const mediaInput = document.getElementById('autoresp-media-input');
     const mediaArea = document.getElementById('media-upload-area');
@@ -1971,6 +2894,7 @@ async function startBot() {
           msg.message.conversation ||
           msg.message.extendedTextMessage?.text ||
           msg.message.documentMessage?.caption ||
+          msg.message.documentWithCaptionMessage?.message?.documentMessage?.caption ||
           msg.message.imageMessage?.caption ||
           msg.message.videoMessage?.caption ||
           msg.message.buttonsResponseMessage?.selectedDisplayText ||
@@ -2086,6 +3010,7 @@ async function startBot() {
             stats = { total: pending, pending: pending, success: 0, failed: 0, rate_limited: 0 };
           }
 
+          const pvNorm = getNormalizedPvContacts();
           const menuText = `🤖 *WHABOT - MENU DE COMANDOS*
 
 📥 *Entrada em Grupos:*
@@ -2093,9 +3018,15 @@ async function startBot() {
 • \`!entrar db\` : Processa todos os grupos pendentes no Banco/Fila.
 • \`!entrar rdb\` : Alterna o modo **Tempo Real (RDB)**. Cada link inserido via API REST entra imediatamente!
 
-📢 *Disparo & Menção Invisível:*
-• \`!divulgar <mensagem>\` : Dispara a mensagem para todos os grupos com **chat aberto**, com **menção invisível** (notificação para todos os membros!).
-• \`!tagall <mensagem>\` ou \`!marcar <mensagem>\` : Envia mensagem no grupo marcando TODOS os membros com **menção invisível**.
+📢 *Disparo em Grupos & Menção Invisível:*
+• \`!divulgar <mensagem>\` : Dispara para todos os grupos com **chat aberto**, com **menção invisível**.
+• \`!tagall <mensagem>\` ou \`!marcar <mensagem>\` : Marca TODOS os membros com **menção invisível**.
+
+👤 *Disparo em Massa no Privado (PV):*
+• \`!contatospv <dd>\` (com arquivo .txt/.csv) : Carrega a lista de contactos aplicando o DDI (ex: \`258\`).
+• \`!divulgarpv <dd> <mensagem/mídia>\` : Dispara texto/mídia no PV para a lista, com **10 min de espera a cada 10 disparos**.
+• \`!pararpv\` : Cancela o disparo PV em andamento.
+_Lista PV atual:_ *${pvNorm.contacts.length} contactos* (DDI *+${pvNorm.ddi}*)
 
 🤖 *Auto-Responder Inteligente:*
 • \`!autoresp off\` : Desativar auto-resposta.
@@ -2114,10 +3045,6 @@ _Status atual:_ *${autoRespMode.toUpperCase()}*
 🗑️ *Gerenciamento de Dados:*
 • \`!delete\` / \`!deletar db\` : Solicita a exclusão dos links.
 • \`!confirmar delete\` : Confirma a exclusão definitiva (válido por 60s).
-
-🌐 *API REST (Render):*
-• \`POST https://whabot-gemini-48ty.onrender.com/api/links\`
-• \`GET https://whabot-gemini-48ty.onrender.com/api/links\`
 
 _Modo RDB Atual:_ *${rdbModeEnabled ? '⚡ ATIVADO' : '⏹️ DESATIVADO'}*`;
 
@@ -2253,106 +3180,252 @@ _Modo RDB Atual:_ *${rdbModeEnabled ? '⚡ ATIVADO' : '⏹️ DESATIVADO'}*`;
         }
 
         // ---------------------------------------------------------
+        // 3.1.5 COMANDO: !contatospv / !listapv [dd] (Carrega arquivo .txt/.csv ou lista de números)
+        // ---------------------------------------------------------
+        if (/^!(contatospv|listapv)(?:\s|$)/i.test(lowerText)) {
+          const rest = trimmedText.replace(/^!(contatospv|listapv)\s*/i, '').trim();
+          const ddiMatch = rest.match(/^(\d{1,3})(?:\s+|$)/);
+          const chosenDdi = ddiMatch ? ddiMatch[1] : (pvContactsState.ddi || '258');
+          const textBodyAfterDdi = ddiMatch ? rest.slice(ddiMatch[0].length).trim() : rest;
+
+          const directMedia = inspectMessageMedia(msg.message);
+          const quotedMsg = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+          const quotedMedia = inspectMessageMedia(quotedMsg);
+
+          let rawContactsText = '';
+          let sourceFileName = 'mensagem';
+
+          const contactDoc = (directMedia && directMedia.isTextContactDoc)
+            ? directMedia
+            : (quotedMedia && quotedMedia.isTextContactDoc)
+            ? quotedMedia
+            : null;
+
+          if (contactDoc) {
+            try {
+              const buf = await downloadMediaMessage(
+                contactDoc.dlMsg,
+                'buffer',
+                {},
+                { logger: pino({ level: 'silent' }), reconnect: sock.type }
+              );
+              rawContactsText = buf.toString('utf-8');
+              sourceFileName = contactDoc.fileName || 'contatos.txt';
+            } catch (dlErr) {
+              await sock.sendMessage(fromJid, {
+                text: `❌ Falha ao baixar o arquivo de contactos: ${dlErr.message}`
+              });
+              continue;
+            }
+          } else {
+            const quotedText = quotedMsg?.conversation || quotedMsg?.extendedTextMessage?.text || '';
+            rawContactsText = textBodyAfterDdi || quotedText;
+          }
+
+          if (!rawContactsText) {
+            const currentNorm = getNormalizedPvContacts();
+            await sock.sendMessage(fromJid, {
+              text: `📋 *Como Carregar Contactos para Disparo PV:*\n\n` +
+                    `• Envie um arquivo \`.txt\` ou \`.csv\` com legenda \`!contatospv 258\`\n` +
+                    `• Ou responda a um arquivo \`.txt\`/\`.csv\` com \`!contatospv 258\`\n` +
+                    `• Ou cole os números: \`!contatospv 258 841234567 829876543\`\n\n` +
+                    `_Lista salva atualmente:_ *${currentNorm.contacts.length} contactos* (DDI *+${currentNorm.ddi}*)`
+            });
+            continue;
+          }
+
+          const { rawTokens, contacts } = extractContactsFromText(rawContactsText, chosenDdi);
+          if (contacts.length === 0) {
+            await sock.sendMessage(fromJid, {
+              text: `⚠️ Nenhum número válido foi encontrado. Verifique se o arquivo \`.txt\`/\`.csv\` contém números de telefone.`
+            });
+            continue;
+          }
+
+          pvContactsState = {
+            ddi: chosenDdi,
+            fileName: sourceFileName,
+            rawTokens,
+            contacts,
+            updatedAt: new Date().toISOString()
+          };
+          savePvContactsState();
+
+          const preview = contacts.slice(0, 5).map(n => `+${n}`).join('\n');
+          await sock.sendMessage(fromJid, {
+            text: `✅ *Lista de Contactos PV Carregada!*\n\n` +
+                  `• 📁 Origem: *${sourceFileName}*\n` +
+                  `• 🌍 DDI aplicado: *+${chosenDdi}*\n` +
+                  `• 👥 Total de contactos: *${contacts.length}*\n\n` +
+                  `*Exemplos normalizados:*\n${preview}\n\n` +
+                  `Agora envie:\n👉 \`!divulgarpv ${chosenDdi} Sua mensagem\`\n_Ou envie uma foto/vídeo/áudio/PDF com legenda \`!divulgarpv ${chosenDdi} Sua legenda\`._`
+          });
+          continue;
+        }
+
+        // ---------------------------------------------------------
+        // 3.1.6 COMANDO: !pararpv / !stoppv (Cancela Disparo PV)
+        // ---------------------------------------------------------
+        if (/^!(pararpv|stoppv|cancelarpv)(?:\s|$)/i.test(lowerText)) {
+          if (!isPvBroadcasting) {
+            await sock.sendMessage(fromJid, { text: `ℹ️ Não há nenhum disparo PV em andamento no momento.` });
+          } else {
+            abortPvBroadcast = true;
+            isPvBroadcasting = false;
+            pvBroadcastProgress.active = false;
+            pvBroadcastProgress.isPaused = false;
+            pvBroadcastProgress.pauseRemainingSeconds = 0;
+            await sock.sendMessage(fromJid, { text: `🛑 Disparo PV cancelado com sucesso!` });
+          }
+          continue;
+        }
+
+        // ---------------------------------------------------------
+        // 3.1.7 COMANDO: !divulgarpv / !dispararpv / !broadcastpv [dd] [mensagem | mídia | arquivo .txt]
+        // Dispara em massa no PV para lista do arquivo aplicando DDI + espera de 10 min a cada 10 disparos
+        // ---------------------------------------------------------
+        if (/^!(divulgarpv|dispararpv|broadcastpv)(?:\s|$)/i.test(lowerText)) {
+          const rest = trimmedText.replace(/^!(divulgarpv|dispararpv|broadcastpv)\s*/i, '').trim();
+          const ddiMatch = rest.match(/^(\d{1,3})(?:\s+|$)/);
+          const chosenDdi = ddiMatch ? ddiMatch[1] : (pvContactsState.ddi || '258');
+          let msgTexto = ddiMatch ? rest.slice(ddiMatch[0].length).trim() : rest;
+
+          const directInfo = inspectMessageMedia(msg.message);
+          const quotedMsg = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+          const quotedInfo = inspectMessageMedia(quotedMsg);
+
+          // Caso um arquivo .txt/.csv de contactos seja enviado junto no comando ou na mensagem citada
+          let contactDocInfo = null;
+          let mediaInfo = null;
+
+          if (directInfo?.isTextContactDoc) {
+            contactDocInfo = directInfo;
+            if (quotedInfo && !quotedInfo.isTextContactDoc) mediaInfo = quotedInfo;
+          } else {
+            if (directInfo) mediaInfo = directInfo;
+            if (quotedInfo?.isTextContactDoc) {
+              contactDocInfo = quotedInfo;
+            } else if (!mediaInfo && quotedInfo) {
+              mediaInfo = quotedInfo;
+            }
+          }
+
+          // Se anexou/citou arquivo .txt/.csv de contactos, extrai e salva na lista PV
+          if (contactDocInfo) {
+            try {
+              const docBuf = await downloadMediaMessage(
+                contactDocInfo.dlMsg,
+                'buffer',
+                {},
+                { logger: pino({ level: 'silent' }), reconnect: sock.type }
+              );
+              const { rawTokens, contacts } = extractContactsFromText(docBuf.toString('utf-8'), chosenDdi);
+              if (contacts.length === 0) {
+                await sock.sendMessage(fromJid, {
+                  text: `⚠️ Nenhum número válido foi encontrado no arquivo \`${contactDocInfo.fileName}\`.`
+                });
+                continue;
+              }
+              pvContactsState = {
+                ddi: chosenDdi,
+                fileName: contactDocInfo.fileName,
+                rawTokens,
+                contacts,
+                updatedAt: new Date().toISOString()
+              };
+              savePvContactsState();
+              console.log(`📋 [Disparo PV] Lista atualizada via comando: ${contacts.length} contactos (DDI +${chosenDdi})`);
+
+              // Se enviou apenas o arquivo .txt com !divulgarpv 258 sem texto/mídia extra, confirma o carregamento
+              if (!msgTexto && !mediaInfo) {
+                await sock.sendMessage(fromJid, {
+                  text: `✅ *${contacts.length} contactos carregados* de \`${contactDocInfo.fileName}\` (DDI *+${chosenDdi}*).\n\nAgora envie a mensagem ou mídia com \`!divulgarpv ${chosenDdi} Sua mensagem\` para iniciar os disparos!`
+                });
+                continue;
+              }
+            } catch (err) {
+              await sock.sendMessage(fromJid, { text: `❌ Erro ao ler arquivo de contactos: ${err.message}` });
+              continue;
+            }
+          }
+
+          // Se respondeu a uma mensagem só de texto e não digitou legenda após !divulgarpv, usa o texto citado
+          if (!msgTexto && !mediaInfo && quotedMsg && !quotedInfo) {
+            msgTexto = (quotedMsg.conversation || quotedMsg.extendedTextMessage?.text || '').trim();
+          }
+
+          const normResult = getNormalizedPvContacts(chosenDdi);
+          if (normResult.contacts.length === 0) {
+            await sock.sendMessage(fromJid, {
+              text: `⚠️ *Nenhuma lista de contactos carregada!*\n\n` +
+                    `1️⃣ Primeiro envie seu arquivo \`.txt\` ou \`.csv\` com legenda \`!contatospv ${chosenDdi}\` (ou carregue na Dashboard).\n` +
+                    `2️⃣ Depois envie \`!divulgarpv ${chosenDdi} Sua mensagem\` (ou foto/vídeo/áudio com legenda \`!divulgarpv ${chosenDdi} ...\`).`
+            });
+            continue;
+          }
+
+          if (!msgTexto && !mediaInfo) {
+            await sock.sendMessage(fromJid, {
+              text: `⚠️ *Uso do Disparo em Massa PV:*\n\n` +
+                    `• *Texto:* \`!divulgarpv ${chosenDdi} Sua mensagem aqui\`\n` +
+                    `• *Imagem/Vídeo/Áudio/PDF:* Envie a mídia com legenda \`!divulgarpv ${chosenDdi} Sua legenda\`\n` +
+                    `• *Com arquivo de contactos direto:* Envie \`.txt\` com legenda \`!divulgarpv ${chosenDdi} Sua mensagem\`\n` +
+                    `• *Cancelar:* \`!pararpv\`\n\n` +
+                    `📋 Lista pronta: *${normResult.contacts.length} contactos* (DDI *+${chosenDdi}*)\n` +
+                    `⏱️ Pausa automática: *10 minutos a cada 10 disparos*`
+            });
+            continue;
+          }
+
+          let mediaBuffer = null;
+          if (mediaInfo) {
+            try {
+              mediaBuffer = await downloadMediaMessage(
+                mediaInfo.dlMsg,
+                'buffer',
+                {},
+                { logger: pino({ level: 'silent' }), reconnect: sock.type }
+              );
+            } catch (dlErr) {
+              await sock.sendMessage(fromJid, {
+                text: `❌ Falha ao baixar mídia para disparo PV: ${dlErr.message}`
+              });
+              continue;
+            }
+          }
+
+          // Dispara em background para não travar o bot durante as pausas de 10 minutos
+          setImmediate(() => {
+            executePvBroadcast({
+              sock,
+              text: msgTexto,
+              ddi: chosenDdi,
+              contacts: normResult.contacts,
+              mediaBuffer,
+              mediaType: mediaInfo ? mediaInfo.mediaType : null,
+              mimeType: mediaInfo ? mediaInfo.mimeType : null,
+              fileName: mediaInfo ? mediaInfo.fileName : '',
+              fromJid
+            });
+          });
+          continue;
+        }
+
+        // ---------------------------------------------------------
         // 3.2 COMANDO: !divulgar / !broadcast <mensagem | mídia+legenda | resposta citando mídia>
         // Dispara para TODOS os grupos com chat aberto + menção invisível
         // Suporta: Texto, Imagem, Vídeo, Áudio, Documento/PDF ou citar qualquer mídia
         // ---------------------------------------------------------
-        if (lowerText.startsWith('!divulgar') || lowerText.startsWith('!broadcast')) {
-          let mediaMsg = null;
-          let mediaType = null; // 'image' | 'video' | 'audio' | 'document'
-          let targetMsgForDl = msg;
-          let mimeType = '';
-          let fileName = 'arquivo';
+        if (/^!(divulgar|broadcast)(?:\s|$)/i.test(lowerText)) {
+          const directInfo = inspectMessageMedia(msg.message);
+          const quotedMsg = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+          const mediaInfo = directInfo || inspectMessageMedia(quotedMsg);
 
-          // 1. Detectar mídia direta anexada na mensagem
-          if (msg.message?.imageMessage) {
-            mediaMsg = msg.message.imageMessage;
-            mediaType = 'image';
-            mimeType = mediaMsg.mimetype || 'image/jpeg';
-          } else if (msg.message?.videoMessage) {
-            mediaMsg = msg.message.videoMessage;
-            mediaType = 'video';
-            mimeType = mediaMsg.mimetype || 'video/mp4';
-          } else if (msg.message?.audioMessage) {
-            mediaMsg = msg.message.audioMessage;
-            mediaType = 'audio';
-            mimeType = mediaMsg.mimetype || 'audio/mp4';
-          } else if (msg.message?.documentMessage) {
-            mediaMsg = msg.message.documentMessage;
-            mediaType = 'document';
-            mimeType = mediaMsg.mimetype || 'application/pdf';
-            fileName = mediaMsg.fileName || 'documento.pdf';
-          } else if (msg.message?.documentWithCaptionMessage?.message?.documentMessage) {
-            mediaMsg = msg.message.documentWithCaptionMessage.message.documentMessage;
-            mediaType = 'document';
-            mimeType = mediaMsg.mimetype || 'application/pdf';
-            fileName = mediaMsg.fileName || 'documento.pdf';
-          } else if (msg.message?.viewOnceMessage?.message?.imageMessage) {
-            mediaMsg = msg.message.viewOnceMessage.message.imageMessage;
-            mediaType = 'image';
-            mimeType = mediaMsg.mimetype || 'image/jpeg';
-          } else if (msg.message?.viewOnceMessage?.message?.videoMessage) {
-            mediaMsg = msg.message.viewOnceMessage.message.videoMessage;
-            mediaType = 'video';
-            mimeType = mediaMsg.mimetype || 'video/mp4';
-          } else if (msg.message?.viewOnceMessageV2?.message?.imageMessage) {
-            mediaMsg = msg.message.viewOnceMessageV2.message.imageMessage;
-            mediaType = 'image';
-            mimeType = mediaMsg.mimetype || 'image/jpeg';
-          } else if (msg.message?.viewOnceMessageV2?.message?.videoMessage) {
-            mediaMsg = msg.message.viewOnceMessageV2.message.videoMessage;
-            mediaType = 'video';
-            mimeType = mediaMsg.mimetype || 'video/mp4';
-          }
-
-          // 2. Detectar mídia em mensagem citada (Reply)
-          const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
-          if (!mediaType && quoted) {
-            if (quoted.imageMessage) {
-              mediaMsg = quoted.imageMessage;
-              mediaType = 'image';
-              mimeType = mediaMsg.mimetype || 'image/jpeg';
-              targetMsgForDl = { message: { imageMessage: quoted.imageMessage } };
-            } else if (quoted.videoMessage) {
-              mediaMsg = quoted.videoMessage;
-              mediaType = 'video';
-              mimeType = mediaMsg.mimetype || 'video/mp4';
-              targetMsgForDl = { message: { videoMessage: quoted.videoMessage } };
-            } else if (quoted.audioMessage) {
-              mediaMsg = quoted.audioMessage;
-              mediaType = 'audio';
-              mimeType = mediaMsg.mimetype || 'audio/mp4';
-              targetMsgForDl = { message: { audioMessage: quoted.audioMessage } };
-            } else if (quoted.documentMessage) {
-              mediaMsg = quoted.documentMessage;
-              mediaType = 'document';
-              mimeType = mediaMsg.mimetype || 'application/pdf';
-              fileName = mediaMsg.fileName || 'documento.pdf';
-              targetMsgForDl = { message: { documentMessage: quoted.documentMessage } };
-            } else if (quoted.documentWithCaptionMessage?.message?.documentMessage) {
-              mediaMsg = quoted.documentWithCaptionMessage.message.documentMessage;
-              mediaType = 'document';
-              mimeType = mediaMsg.mimetype || 'application/pdf';
-              fileName = mediaMsg.fileName || 'documento.pdf';
-              targetMsgForDl = { message: { documentMessage: quoted.documentWithCaptionMessage.message.documentMessage } };
-            } else if (quoted.viewOnceMessage?.message?.imageMessage) {
-              mediaMsg = quoted.viewOnceMessage.message.imageMessage;
-              mediaType = 'image';
-              mimeType = mediaMsg.mimetype || 'image/jpeg';
-              targetMsgForDl = { message: { imageMessage: quoted.viewOnceMessage.message.imageMessage } };
-            } else if (quoted.viewOnceMessage?.message?.videoMessage) {
-              mediaMsg = quoted.viewOnceMessage.message.videoMessage;
-              mediaType = 'video';
-              mimeType = mediaMsg.mimetype || 'video/mp4';
-              targetMsgForDl = { message: { videoMessage: quoted.viewOnceMessage.message.videoMessage } };
-            }
-          }
-
-          // 3. Extrair texto / legenda
+          // Extrair texto / legenda
           const msgTexto = trimmedText.replace(/^!(divulgar|broadcast)\s*/i, '').trim();
 
           // Sem conteúdo (nem mídia nem texto)
-          if (!msgTexto && !mediaType) {
+          if (!msgTexto && !mediaInfo) {
             await sock.sendMessage(fromJid, {
               text: `⚠️ *Uso do Comando de Divulgação:*\n\n` +
                     `📝 *Texto:* \`!divulgar Minha mensagem aqui\`\n` +
@@ -2366,17 +3439,17 @@ _Modo RDB Atual:_ *${rdbModeEnabled ? '⚡ ATIVADO' : '⏹️ DESATIVADO'}*`;
             continue;
           }
 
-          // 4. Baixar mídia se detectada
+          // Baixar mídia se detectada
           let mediaBuffer = null;
-          if (mediaType && targetMsgForDl) {
+          if (mediaInfo) {
             try {
               mediaBuffer = await downloadMediaMessage(
-                targetMsgForDl,
+                mediaInfo.dlMsg,
                 'buffer',
                 {},
                 { logger: pino({ level: 'silent' }), reconnect: sock.type }
               );
-              console.log(`📎 [Divulgar] Mídia (${mediaType}) baixada com sucesso: ${mediaBuffer.length} bytes`);
+              console.log(`📎 [Divulgar] Mídia (${mediaInfo.mediaType}) baixada com sucesso: ${mediaBuffer.length} bytes`);
             } catch (dlErr) {
               console.error(`❌ Erro ao baixar mídia para divulgação:`, dlErr.message);
               await sock.sendMessage(fromJid, {
@@ -2386,15 +3459,17 @@ _Modo RDB Atual:_ *${rdbModeEnabled ? '⚡ ATIVADO' : '⏹️ DESATIVADO'}*`;
             }
           }
 
-          // 5. Executa a divulgação com menção invisível
-          await executeBroadcast({
-            sock,
-            text: msgTexto,
-            mediaBuffer,
-            mediaType,
-            mimeType,
-            fileName,
-            fromJid
+          // Executa a divulgação com menção invisível
+          setImmediate(() => {
+            executeBroadcast({
+              sock,
+              text: msgTexto,
+              mediaBuffer,
+              mediaType: mediaInfo ? mediaInfo.mediaType : null,
+              mimeType: mediaInfo ? mediaInfo.mimeType : null,
+              fileName: mediaInfo ? mediaInfo.fileName : '',
+              fromJid
+            });
           });
           continue;
         }
