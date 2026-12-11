@@ -4,6 +4,7 @@ import {
   DisconnectReason,
   downloadMediaMessage,
   Browsers,
+  fetchLatestBaileysVersion,
   getUrlInfo,
   extractUrlFromText
 } from '@whiskeysockets/baileys';
@@ -2813,10 +2814,22 @@ async function startBot() {
 
   const { state, saveCreds } = await useMultiFileAuthState(authPath);
 
+  let waVersion;
+  try {
+    const verInfo = await fetchLatestBaileysVersion();
+    waVersion = verInfo?.version;
+    if (waVersion) {
+      console.log(`📡 Usando versão WhatsApp Web: ${waVersion.join('.')}`);
+    }
+  } catch (e) {
+    console.warn('⚠️ Falha ao buscar versão WA Web mais recente, usando padrão:', e.message);
+  }
+
   const sock = makeWASocket({
     logger: pino({ level: 'silent' }),
     printQRInTerminal: false,
     auth: state,
+    ...(waVersion ? { version: waVersion } : {}),
     browser: Browsers.ubuntu('Chrome'),
     getUrlInfo: getUrlInfo
   });
