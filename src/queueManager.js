@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 
 const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : process.cwd();
-const QUEUE_FILE = path.resolve(DATA_DIR, 'queue.json');
+const DEFAULT_QUEUE_FILE = path.resolve(DATA_DIR, 'queue.json');
 
 const defaultState = {
   pending: [],
@@ -12,37 +12,39 @@ const defaultState = {
 };
 
 export class QueueManager {
-  constructor() {
+  constructor(queueFilePath = null) {
+    this.queueFilePath = queueFilePath ? path.resolve(queueFilePath) : DEFAULT_QUEUE_FILE;
     this.ensureDataDir();
     this.data = this.loadQueue();
   }
 
   ensureDataDir() {
     try {
-      if (!fs.existsSync(DATA_DIR)) {
-        fs.mkdirSync(DATA_DIR, { recursive: true });
+      const dir = path.dirname(this.queueFilePath);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
       }
     } catch (err) {
-      console.error('[QueueManager] Erro ao criar DATA_DIR:', err.message);
+      console.error('[QueueManager] Erro ao criar diretório da fila:', err.message);
     }
   }
 
   loadQueue() {
     try {
-      if (fs.existsSync(QUEUE_FILE)) {
-        const raw = fs.readFileSync(QUEUE_FILE, 'utf-8');
+      if (fs.existsSync(this.queueFilePath)) {
+        const raw = fs.readFileSync(this.queueFilePath, 'utf-8');
         return JSON.parse(raw);
       }
     } catch (err) {
       console.error('[QueueManager] Erro ao carregar queue.json:', err.message);
     }
-    return { ...defaultState };
+    return { ...defaultState, pending: [], history: [] };
   }
 
   saveQueue() {
     try {
       this.ensureDataDir();
-      fs.writeFileSync(QUEUE_FILE, JSON.stringify(this.data, null, 2), 'utf-8');
+      fs.writeFileSync(this.queueFilePath, JSON.stringify(this.data, null, 2), 'utf-8');
     } catch (err) {
       console.error('[QueueManager] Erro ao salvar queue.json:', err.message);
     }

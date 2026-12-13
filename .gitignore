@@ -1,5 +1,13 @@
 node_modules/
 auth_info/
+bots/
+data/
 queue.json
+sicro_sync.json
+bots_registry.json
+bot_state.json
+pv_contacts.json
+*_media
+*_media_meta.json
 *.log
 .DS_Store

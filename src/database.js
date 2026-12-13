@@ -5,7 +5,6 @@ import path from 'path';
 const { Pool } = pg;
 
 const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : process.cwd();
-const QUEUE_FILE = path.resolve(DATA_DIR, 'queue.json');
 
 // URL padrão: Cluster Fly Postgres interno (metaai-db / whabot_db)
 const defaultFlyPostgresUrl =
@@ -22,12 +21,11 @@ const isSslDisabled =
 export const pool = new Pool({
   connectionString,
   ssl: isSslDisabled ? false : { rejectUnauthorized: false },
-  max: 5,
+  max: 10,
   idleTimeoutMillis: 20000,
-  connectionTimeoutMillis: 3500 // 3.5 segundos para falhar rápido e nunca travar o bot
+  connectionTimeoutMillis: 3500
 });
 
-// Flag de circuito: se o DB falhar consecutivamente, pausa chamadas por 20 segundos
 let isDbHealthy = true;
 let nextDbCheckTime = 0;
 
@@ -37,25 +35,34 @@ pool.on('error', (err) => {
   nextDbCheckTime = Date.now() + 20000;
 });
 
-// Funções auxiliares para fila local quando o banco estiver offline
-function loadLocalQueue() {
+function getQueueFileForBot(botId = 'main') {
+  if (!botId || botId === 'main') {
+    return path.resolve(DATA_DIR, 'queue.json');
+  }
+  return path.resolve(DATA_DIR, 'bots', botId, 'queue.json');
+}
+
+function loadLocalQueue(botId = 'main') {
+  const file = getQueueFileForBot(botId);
   try {
-    if (fs.existsSync(QUEUE_FILE)) {
-      return JSON.parse(fs.readFileSync(QUEUE_FILE, 'utf-8'));
+    if (fs.existsSync(file)) {
+      return JSON.parse(fs.readFileSync(file, 'utf-8'));
     }
   } catch (e) {}
   return { pending: [], history: [], nextScheduledRun: null };
 }
 
-function saveLocalQueue(data) {
+function saveLocalQueue(data, botId = 'main') {
+  const file = getQueueFileForBot(botId);
   try {
-    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(QUEUE_FILE, JSON.stringify(data, null, 2), 'utf-8');
+    const dir = path.dirname(file);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(data, null, 2), 'utf-8');
   } catch (e) {}
 }
 
 /**
- * Função utilitária para executar consultas com auto-retry rápido
+ * Executa consultas PostgreSQL com auto-retry rápido e circuit breaker.
  */
 async function executeWithRetry(fn, retries = 2) {
   if (!isDbHealthy && Date.now() < nextDbCheckTime) {
@@ -91,13 +98,14 @@ async function executeWithRetry(fn, retries = 2) {
 }
 
 /**
- * Inicializa a tabela de links no PostgreSQL se não existir
+ * Inicializa e migra a tabela group_links para suportar múltiplos bots (bot_id).
  */
 export async function initDb() {
   const query = `
     CREATE TABLE IF NOT EXISTS group_links (
       id SERIAL PRIMARY KEY,
-      code VARCHAR(64) UNIQUE NOT NULL,
+      bot_id VARCHAR(64) NOT NULL DEFAULT 'main',
+      code VARCHAR(64) NOT NULL,
       url TEXT NOT NULL,
       status VARCHAR(32) NOT NULL DEFAULT 'pending',
       group_name TEXT DEFAULT '',
@@ -105,6 +113,9 @@ export async function initDb() {
       created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
       updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
     );
+    ALTER TABLE group_links ADD COLUMN IF NOT EXISTS bot_id VARCHAR(64) NOT NULL DEFAULT 'main';
+    ALTER TABLE group_links DROP CONSTRAINT IF EXISTS group_links_code_key;
+    CREATE UNIQUE INDEX IF NOT EXISTS group_links_bot_code_idx ON group_links (bot_id, code);
   `;
   try {
     await executeWithRetry(async () => {
@@ -115,18 +126,18 @@ export async function initDb() {
         client.release();
       }
     });
-    console.log('🐘 PostgreSQL conectado e tabela group_links pronta!');
+    console.log('🐘 PostgreSQL conectado e tabela group_links (Multi-Bot) pronta!');
   } catch (err) {
-    console.warn('⚠️ PostgreSQL offline ou inacessível no momento. Usando armazenamento local em disco (/var/data):', err.message);
+    console.warn('⚠️ PostgreSQL offline ou inacessível no momento. Usando armazenamento local em disco:', err.message);
   }
 }
 
 /**
- * Adiciona novos convites ao PostgreSQL ou fila local
+ * Adiciona novos convites ao PostgreSQL ou fila local para um bot específico.
  */
-export async function addLinks(items) {
+export async function addLinks(items, botId = 'main') {
   if (!items || items.length === 0) {
-    const totalPending = await getPendingCount();
+    const totalPending = await getPendingCount(botId);
     return { addedCount: 0, totalPending };
   }
 
@@ -139,10 +150,10 @@ export async function addLinks(items) {
         await client.query('BEGIN');
         for (const item of items) {
           const res = await client.query(
-            `INSERT INTO group_links (code, url, status) 
-             VALUES ($1, $2, 'pending') 
-             ON CONFLICT (code) DO NOTHING;`,
-            [item.code, item.url]
+            `INSERT INTO group_links (bot_id, code, url, status)
+             VALUES ($1, $2, $3, 'pending')
+             ON CONFLICT (bot_id, code) DO NOTHING;`,
+            [botId, item.code, item.url]
           );
           if (res.rowCount > 0) {
             addedCount++;
@@ -156,11 +167,10 @@ export async function addLinks(items) {
         client.release();
       }
     });
-    const totalPending = await getPendingCount();
+    const totalPending = await getPendingCount(botId);
     return { addedCount, totalPending };
   } catch (err) {
-    // Fallback transparente para armazenamento local em arquivo
-    const local = loadLocalQueue();
+    const local = loadLocalQueue(botId);
     const existingCodes = new Set([
       ...local.pending.map((i) => i.code),
       ...local.history.map((h) => h.code)
@@ -177,24 +187,25 @@ export async function addLinks(items) {
         addedCount++;
       }
     }
-    saveLocalQueue(local);
+    saveLocalQueue(local, botId);
     return { addedCount, totalPending: local.pending.length };
   }
 }
 
 /**
- * Retorna todos os links com status 'pending'
+ * Retorna links pendentes de um bot específico.
  */
-export async function getPendingLinks() {
+export async function getPendingLinks(botId = 'main') {
   try {
     return await executeWithRetry(async () => {
       const res = await pool.query(
-        `SELECT id, code, url FROM group_links WHERE status = 'pending' ORDER BY id ASC;`
+        `SELECT id, code, url FROM group_links WHERE bot_id = $1 AND status = 'pending' ORDER BY id ASC;`,
+        [botId]
       );
       return res.rows;
     });
   } catch (err) {
-    const local = loadLocalQueue();
+    const local = loadLocalQueue(botId);
     return local.pending.map((item, idx) => ({
       id: idx + 1,
       code: item.code,
@@ -204,36 +215,38 @@ export async function getPendingLinks() {
 }
 
 /**
- * Retorna o total de links com status 'pending'
+ * Retorna o total de links pendentes de um bot específico.
  */
-export async function getPendingCount() {
+export async function getPendingCount(botId = 'main') {
   try {
     return await executeWithRetry(async () => {
-      const res = await pool.query(`SELECT COUNT(*)::int as count FROM group_links WHERE status = 'pending';`);
+      const res = await pool.query(
+        `SELECT COUNT(*)::int as count FROM group_links WHERE bot_id = $1 AND status = 'pending';`,
+        [botId]
+      );
       return res.rows[0]?.count || 0;
     });
   } catch (err) {
-    const local = loadLocalQueue();
+    const local = loadLocalQueue(botId);
     return local.pending.length;
   }
 }
 
 /**
- * Atualiza o status e informações de um link após a tentativa de entrada
+ * Atualiza o status de um link para um bot específico.
  */
-export async function updateLinkStatus(code, status, groupName = '', reason = '') {
+export async function updateLinkStatus(code, status, groupName = '', reason = '', botId = 'main') {
   try {
     await executeWithRetry(async () => {
       await pool.query(
-        `UPDATE group_links 
-         SET status = $1, group_name = $2, reason = $3, updated_at = NOW() 
-         WHERE code = $4;`,
-        [status, groupName, reason, code]
+        `UPDATE group_links
+         SET status = $1, group_name = $2, reason = $3, updated_at = NOW()
+         WHERE bot_id = $4 AND code = $5;`,
+        [status, groupName, reason, botId, code]
       );
     });
   } catch (err) {
-    // Atualiza na fila local
-    const local = loadLocalQueue();
+    const local = loadLocalQueue(botId);
     const idx = local.pending.findIndex((p) => p.code === code);
     if (idx !== -1) {
       const item = local.pending.splice(idx, 1)[0];
@@ -244,30 +257,47 @@ export async function updateLinkStatus(code, status, groupName = '', reason = ''
         reason,
         processedAt: new Date().toISOString()
       });
-      saveLocalQueue(local);
+      saveLocalQueue(local, botId);
     }
   }
 }
 
 /**
- * Retorna o resumo estatístico de todos os links no banco ou fila local
+ * Retorna todos os links com status 'success' de todos os bots (usado pelo /sicro).
  */
-export async function getStats() {
+export async function getAllSuccessLinksAcrossBots() {
   try {
     return await executeWithRetry(async () => {
-      const res = await pool.query(`
-        SELECT 
+      const res = await pool.query(
+        `SELECT bot_id, code, url, group_name FROM group_links WHERE status = 'success';`
+      );
+      return res.rows;
+    });
+  } catch (err) {
+    return [];
+  }
+}
+
+/**
+ * Retorna resumo estatístico de um bot específico.
+ */
+export async function getStats(botId = 'main') {
+  try {
+    return await executeWithRetry(async () => {
+      const res = await pool.query(
+        `SELECT
           COUNT(*)::int as total,
           COUNT(*) FILTER (WHERE status = 'pending')::int as pending,
           COUNT(*) FILTER (WHERE status = 'success')::int as success,
           COUNT(*) FILTER (WHERE status = 'failed')::int as failed,
           COUNT(*) FILTER (WHERE status = 'rate_limited')::int as rate_limited
-        FROM group_links;
-      `);
+        FROM group_links WHERE bot_id = $1;`,
+        [botId]
+      );
       return res.rows[0] || { total: 0, pending: 0, success: 0, failed: 0, rate_limited: 0 };
     });
   } catch (err) {
-    const local = loadLocalQueue();
+    const local = loadLocalQueue(botId);
     const pending = local.pending.length;
     const success = local.history.filter((h) => h.status === 'success').length;
     const failed = local.history.filter((h) => h.status === 'failed').length;
@@ -278,45 +308,46 @@ export async function getStats() {
 }
 
 /**
- * Remove todos os links do banco de dados e da fila local
+ * Remove todos os links de um bot específico.
  */
-export async function deleteAllLinks() {
+export async function deleteAllLinks(botId = 'main') {
   let count = 0;
   try {
     await executeWithRetry(async () => {
-      const res = await pool.query(`DELETE FROM group_links;`);
+      const res = await pool.query(`DELETE FROM group_links WHERE bot_id = $1;`, [botId]);
       count = res.rowCount;
     });
   } catch (err) {}
 
-  const local = loadLocalQueue();
+  const local = loadLocalQueue(botId);
   count = Math.max(count, local.pending.length + local.history.length);
-  saveLocalQueue({ pending: [], history: [], nextScheduledRun: null });
+  saveLocalQueue({ pending: [], history: [], nextScheduledRun: null }, botId);
   return count;
 }
 
 /**
- * Retorna todos os links cadastrados (para GET /api/links e dashboard)
+ * Retorna todos os links cadastrados de um bot específico.
  */
-export async function getAllLinks(statusFilter = null) {
+export async function getAllLinks(statusFilter = null, botId = 'main') {
   try {
     return await executeWithRetry(async () => {
       if (statusFilter) {
         const res = await pool.query(
-          `SELECT id, code, url, status, group_name, reason, created_at, updated_at 
-           FROM group_links WHERE status = $1 ORDER BY id DESC;`,
-          [statusFilter]
+          `SELECT id, bot_id, code, url, status, group_name, reason, created_at, updated_at
+           FROM group_links WHERE bot_id = $1 AND status = $2 ORDER BY id DESC;`,
+          [botId, statusFilter]
         );
         return res.rows;
       }
       const res = await pool.query(
-        `SELECT id, code, url, status, group_name, reason, created_at, updated_at 
-         FROM group_links ORDER BY id DESC LIMIT 500;`
+        `SELECT id, bot_id, code, url, status, group_name, reason, created_at, updated_at
+         FROM group_links WHERE bot_id = $1 ORDER BY id DESC LIMIT 500;`,
+        [botId]
       );
       return res.rows;
     });
   } catch (err) {
-    const local = loadLocalQueue();
+    const local = loadLocalQueue(botId);
     const all = [
       ...local.pending.map((p) => ({
         code: p.code,
