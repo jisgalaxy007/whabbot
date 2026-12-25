@@ -6,21 +6,31 @@ import http from 'http';
 import {
   extractInviteCodes,
   normalizePhoneNumber,
-  extractContactsFromText
+  extractContactsFromText,
+  getRandomDelay,
+  sleep,
+  formatDate
 } from './utils.js';
 import {
   initDb,
   addLinks,
+  getPendingLinks,
+  getPendingCount,
+  updateLinkStatus,
   deleteAllLinks,
   getAllLinks,
   getStats
 } from './database.js';
+import { generateReport } from './reportManager.js';
 import { SyncManager } from './syncManager.js';
 import {
   BotInstance,
   inferMimeAndType,
   parseMultipartBuffer,
-  getMediaTypeLabel
+  getMediaTypeLabel,
+  prepareTextMessageWithPreview,
+  PV_BATCH_SIZE,
+  PV_PAUSE_MS
 } from './botInstance.js';
 import { renderDashboardHtml } from './dashboardHtml.js';
 
@@ -59,6 +69,30 @@ class MultiBotCoordinator {
   constructor() {
     this.bots = new Map();
     this.linkCursor = 0;
+
+    // Estado da Fila Compartilhada (Work-Stealing) para grupos
+    this.sharedGroupProcessing = false;
+    this.abortSharedGroups = false;
+    this.sharedActiveItems = [];
+    this.sharedActiveCodes = new Set();
+    this.sharedActiveStats = { total: 0, processed: 0, botsCount: 0 };
+
+    // Estado do Disparo PV Compartilhado (!divpvbot)
+    this.sharedPvProcessing = false;
+    this.abortSharedPv = false;
+    this.sharedPvProgress = {
+      active: false,
+      total: 0,
+      current: 0,
+      success: 0,
+      failed: 0,
+      ddi: '258',
+      mediaType: 'text',
+      message: '',
+      isPaused: false,
+      pauseRemainingSeconds: 0,
+      startedAt: null
+    };
 
     // Cria instância do Bot Principal
     const mainBot = new BotInstance({
@@ -115,7 +149,7 @@ class MultiBotCoordinator {
     }
   }
 
-  createSecondaryBot(creatorJid = null) {
+  createSecondaryBot(creatorJid = null, pairingPhone = null) {
     const entry = syncManager.allocateBotEntry(creatorJid);
     const botDir = path.join(DATA_DIR, 'bots', entry.id);
     const botAuth = path.join(botDir, 'auth_info');
@@ -131,6 +165,9 @@ class MultiBotCoordinator {
       syncManager,
       coordinator: this
     });
+    if (pairingPhone) {
+      secBot.pendingPairingPhone = String(pairingPhone).replace(/\D/g, '').replace(/^00/, '');
+    }
     this.bots.set(entry.id, secBot);
     secBot.start().catch((err) => {
       console.error(`❌ Erro ao iniciar ${secBot.name}:`, err.message);
@@ -179,7 +216,25 @@ class MultiBotCoordinator {
     return count;
   }
 
-  async distributeGroupLinks(uniqueLinks, fromJid = null) {
+  stopSharedGroupQueue() {
+    this.abortSharedGroups = true;
+    this.sharedGroupProcessing = false;
+    this.sharedActiveItems = [];
+    this.sharedActiveCodes.clear();
+  }
+
+  async _saveSharedGroupItems(items, sourceJid) {
+    const mainBot = this.getMainBot();
+    const localRes = mainBot.queueManager.addToQueue(items, sourceJid || 'shared@system');
+    let dbAdded = 0;
+    try {
+      const dbRes = await addLinks(items, 'main');
+      dbAdded = dbRes.addedCount;
+    } catch (e) {}
+    return dbAdded || localRes.addedCount;
+  }
+
+  async enqueueAndRunSharedGroups(uniqueLinks, fromJid = null) {
     const mainBot = this.getMainBot();
     const sicro = syncManager.isSicroEnabled();
 
@@ -202,78 +257,243 @@ class MultiBotCoordinator {
       return { addedCount: 0, skippedCount };
     }
 
-    const connected = this.getConnectedBots();
-    const targets = connected.length > 0 ? connected : [mainBot];
+    const addedCount = await this._saveSharedGroupItems(filtered, fromJid);
 
-    // Se houver apenas 1 link, escolhe o próximo bot via round-robin para balancear grupos
-    if (filtered.length === 1) {
-      const bot = targets[this.linkCursor % targets.length];
-      this.linkCursor = (this.linkCursor + 1) % targets.length;
-      const single = filtered[0];
-
-      if (fromJid && mainBot?.isConnected && mainBot?.sock) {
-        await mainBot.sock.sendMessage(fromJid, {
-          text: `⏳ *[Multi-Bot → ${bot.name}]* Entrando no grupo...\n🔗 ${single.url}`
-        });
-      }
-
-      if (bot.isConnected && bot.sock) {
-        const result = await bot.safeJoinWithSicro(single);
-        if (fromJid && mainBot?.isConnected && mainBot?.sock) {
-          if (result.skippedSicro) {
-            await mainBot.sock.sendMessage(fromJid, { text: `⏭️ *[SICRO]* ${result.reason}` });
-          } else if (result.success) {
-            await mainBot.sock.sendMessage(fromJid, { text: `✅ *${bot.name} entrou!*\n• Grupo: *${result.groupName}*` });
-          } else {
-            await mainBot.sock.sendMessage(fromJid, { text: `❌ *${bot.name} falhou:* ${result.reason}` });
-          }
-        }
-      }
-      return { addedCount: 1, skippedCount };
-    }
-
-    // Distribui múltiplos links em fatias disjuntas para os bots conectados entrarem em paralelo em grupos diferentes
-    const buckets = targets.map(() => []);
-    filtered.forEach((item, idx) => {
-      buckets[idx % targets.length].push(item);
+    setImmediate(() => {
+      this.runSharedGroupQueue(fromJid, {
+        preloadedItems: filtered,
+        preSkippedCount: skippedCount
+      });
     });
 
-    let totalAdded = 0;
-    const distSummary = [];
-    for (let i = 0; i < targets.length; i++) {
-      const bot = targets[i];
-      const bucket = buckets[i];
-      if (bucket.length === 0) continue;
+    return { addedCount, skippedCount };
+  }
 
-      const localRes = bot.queueManager.addToQueue(bucket, fromJid || 'multi@system');
-      let dbAdded = 0;
-      try {
-        const dbRes = await addLinks(bucket, bot.id);
-        dbAdded = dbRes.addedCount;
-      } catch (e) {}
+  async runSharedGroupQueueFromDb(fromJid = null) {
+    const mainBot = this.getMainBot();
+    const seenCodes = new Set();
+    const mergedItems = [];
 
-      const added = dbAdded || localRes.addedCount;
-      totalAdded += added;
-      distSummary.push(`• *${bot.name}*: ${bucket.length} link(s)`);
+    const collectFromBot = async (bot) => {
+      let list = [];
+      try { list = await getPendingLinks(bot.id); } catch (e) {}
+      if (!list || list.length === 0) {
+        list = bot.queueManager.getPendingItems();
+      }
+      for (const item of list) {
+        if (item?.code && !seenCodes.has(item.code)) {
+          seenCodes.add(item.code);
+          mergedItems.push(item);
+        }
+      }
+    };
+
+    await collectFromBot(mainBot);
+    for (const bot of this.getBots()) {
+      if (bot.id !== 'main') await collectFromBot(bot);
     }
 
-    if (fromJid && mainBot?.isConnected && mainBot?.sock) {
-      await mainBot.sock.sendMessage(fromJid, {
-        text: `🤖 *Links Distribuídos (Modo MULTI)*\n\n` +
-              `${distSummary.join('\n')}` +
-              (skippedCount > 0 ? `\n• ⏭️ Ignorados (SICRO): *${skippedCount}*` : '') +
-              `\n\nIniciando entradas simultâneas em grupos diferentes...`
-      });
+    if (mergedItems.length === 0) {
+      if (fromJid && mainBot?.isConnected && mainBot?.sock) {
+        await mainBot.sock.sendMessage(fromJid, { text: `ℹ️ *Sem Links Pendentes* na fila compartilhada.` });
+      }
+      return { started: false, total: 0 };
     }
 
-    for (let i = 0; i < targets.length; i++) {
-      const bot = targets[i];
-      if (buckets[i].length > 0 && bot.isConnected) {
-        setImmediate(() => bot.processHybridQueue(fromJid));
+    // Consolida links pendentes no armazenamento do Bot Principal
+    await this._saveSharedGroupItems(mergedItems, fromJid || 'db@shared');
+    return this.runSharedGroupQueue(fromJid, { preloadedItems: mergedItems, preSkippedCount: 0 });
+  }
+
+  async runSharedGroupQueue(fromJid = null, { preloadedItems = null, preSkippedCount = 0 } = {}) {
+    const mainBot = this.getMainBot();
+    const reportTargetJid = fromJid || mainBot?.rdbTargetJid || null;
+
+    // Se a fila compartilhada já estiver ativa, apenas acrescenta novos links na fila em memória
+    if (this.sharedGroupProcessing) {
+      if (Array.isArray(preloadedItems) && preloadedItems.length > 0) {
+        let pushed = 0;
+        for (const item of preloadedItems) {
+          if (!this.sharedActiveCodes.has(item.code)) {
+            this.sharedActiveItems.push(item);
+            this.sharedActiveCodes.add(item.code);
+            pushed++;
+          }
+        }
+        this.sharedActiveStats.total += pushed;
+        if (fromJid && pushed > 0 && mainBot?.isConnected && mainBot?.sock) {
+          try {
+            await mainBot.sock.sendMessage(fromJid, {
+              text: `➕ *+${pushed} link(s)* adicionados à fila compartilhada em andamento!`
+            });
+          } catch (e) {}
+        }
+      }
+      return { started: true, appended: true };
+    }
+
+    let itemsToRun = Array.isArray(preloadedItems) ? [...preloadedItems] : [];
+    if (itemsToRun.length === 0) {
+      try { itemsToRun = await getPendingLinks('main'); } catch (e) {}
+      if (itemsToRun.length === 0) {
+        itemsToRun = mainBot.queueManager.getPendingItems();
       }
     }
 
-    return { addedCount: totalAdded, skippedCount };
+    if (itemsToRun.length === 0) {
+      if (fromJid && mainBot?.isConnected && mainBot?.sock) {
+        await mainBot.sock.sendMessage(fromJid, { text: `ℹ️ *Sem Links Pendentes* na fila compartilhada.` });
+      }
+      return { started: false, total: 0 };
+    }
+
+    const connected = this.getConnectedBots();
+    const eligibleBots = connected.filter((b) => !b.queueManager.isScheduledWaitActive());
+
+    if (eligibleBots.length === 0) {
+      if (fromJid && mainBot?.isConnected && mainBot?.sock) {
+        const nextWait = connected.map((b) => b.queueManager.getNextScheduledRun()).filter(Boolean).sort()[0];
+        const waitText = nextWait
+          ? `⏳ Todos os bots conectados estão em espera de limite temporário até *${formatDate(nextWait)}*.`
+          : `⚠️ Nenhum bot conectado no momento para processar a fila.`;
+        await mainBot.sock.sendMessage(fromJid, { text: waitText });
+      }
+      return { started: false, total: itemsToRun.length };
+    }
+
+    this.sharedGroupProcessing = true;
+    this.abortSharedGroups = false;
+    this.sharedActiveItems = [...itemsToRun];
+    this.sharedActiveCodes = new Set(itemsToRun.map((i) => i.code));
+    this.sharedActiveStats = {
+      total: itemsToRun.length,
+      processed: 0,
+      botsCount: eligibleBots.length
+    };
+
+    const botSummaryList = eligibleBots.map((b) => b.name).join(', ');
+    if (reportTargetJid && mainBot?.isConnected && mainBot?.sock) {
+      try {
+        await mainBot.sock.sendMessage(reportTargetJid, {
+          text: `🚀 *Fila Compartilhada Iniciada (${eligibleBots.length} bot(s))!*\n\n` +
+                `• 🔗 Links na fila: *${itemsToRun.length}*\n` +
+                (preSkippedCount > 0 ? `• ⏭️ Ignorados (SICRO): *${preSkippedCount}*\n` : '') +
+                `• 🤖 Trabalhando juntos: *${botSummaryList}*\n\n` +
+                `_Cada bot pega o próximo link livre da mesma fila. Ao terminar, o Bot Principal enviará 1 relatório único._`
+        });
+      } catch (e) {}
+    }
+
+    const batchResults = [];
+    let skippedCount = preSkippedCount;
+    let limitHits = 0;
+
+    const runWorker = async (bot) => {
+      let attempts = 0;
+      while (!this.abortSharedGroups && !bot.destroyed && bot.isConnected && !bot.queueManager.isScheduledWaitActive()) {
+        if (attempts > 0) {
+          const delayMs = getRandomDelay(config.minDelaySeconds, config.maxDelaySeconds);
+          for (let waited = 0; waited < delayMs; waited += 500) {
+            if (this.abortSharedGroups || this.sharedActiveItems.length === 0 || !bot.isConnected || bot.destroyed) break;
+            await sleep(500);
+          }
+        }
+
+        if (this.abortSharedGroups || this.sharedActiveItems.length === 0 || !bot.isConnected || bot.destroyed) {
+          break;
+        }
+
+        const item = this.sharedActiveItems.shift();
+        if (!item) break;
+        this.sharedActiveCodes.delete(item.code);
+        attempts++;
+
+        const result = await bot.safeJoinWithSicro(item);
+        this.sharedActiveStats.processed++;
+
+        if (result.skippedSicro) {
+          skippedCount++;
+          try { await updateLinkStatus(item.code, 'success', 'SICRO (Outro Bot)', result.reason, 'main'); } catch (e) {}
+          mainBot.queueManager.markProcessed(item.code, 'success', result.reason, 'SICRO (Outro Bot)');
+        } else if (result.success) {
+          try { await updateLinkStatus(item.code, 'success', result.groupName, `Entrou via ${bot.name}`, 'main'); } catch (e) {}
+          mainBot.queueManager.markProcessed(item.code, 'success', `Entrou via ${bot.name}`, result.groupName);
+          batchResults.push({
+            code: item.code,
+            url: item.url,
+            status: 'success',
+            reason: 'Sucesso',
+            groupName: result.groupName,
+            botName: bot.name
+          });
+        } else if (result.isRateLimited) {
+          limitHits++;
+          // Devolve o item para a fila compartilhada para outros bots continuarem
+          this.sharedActiveItems.unshift(item);
+          this.sharedActiveCodes.add(item.code);
+
+          bot.queueManager.scheduleNextBatch(config.rescheduleHours || 2);
+          console.log(`⏳ [${bot.name}] Rate limit (429). Link devolvido para fila; apenas este bot pausou.`);
+          break;
+        } else {
+          try { await updateLinkStatus(item.code, 'failed', '', result.reason, 'main'); } catch (e) {}
+          mainBot.queueManager.markProcessed(item.code, 'failed', result.reason, result.groupName);
+          batchResults.push({
+            code: item.code,
+            url: item.url,
+            status: 'failed',
+            reason: result.reason,
+            groupName: result.groupName,
+            botName: bot.name
+          });
+        }
+      }
+    };
+
+    try {
+      await Promise.all(eligibleBots.map((bot) => runWorker(bot)));
+    } finally {
+      this.sharedGroupProcessing = false;
+      this.sharedActiveItems = [];
+      this.sharedActiveCodes.clear();
+    }
+
+    let remainingPending = 0;
+    try {
+      remainingPending = await getPendingCount('main');
+    } catch (e) {
+      remainingPending = mainBot.queueManager.getPendingItems().length;
+    }
+
+    const scheduledNextRun = limitHits > 0 && remainingPending > 0
+      ? eligibleBots.map((b) => b.queueManager.getNextScheduledRun()).filter(Boolean).sort()[0] || null
+      : null;
+
+    if (reportTargetJid && mainBot?.isConnected && mainBot?.sock) {
+      const reportText = generateReport({
+        results: batchResults,
+        totalPending: remainingPending,
+        skipped: skippedCount,
+        nextRunTime: scheduledNextRun,
+        limitReached: limitHits > 0 && remainingPending > 0
+      });
+      try {
+        await mainBot.sock.sendMessage(reportTargetJid, {
+          text: `🤖 *Relatório Consolidado (${eligibleBots.length} bot(s))*\n\n${reportText}`
+        });
+      } catch (e) {}
+    }
+
+    return {
+      started: true,
+      processed: batchResults.length,
+      skipped: skippedCount,
+      remainingPending
+    };
+  }
+
+  async distributeGroupLinks(uniqueLinks, fromJid = null) {
+    return this.enqueueAndRunSharedGroups(uniqueLinks, fromJid);
   }
 
   async runMultiGroupBroadcast({
@@ -402,54 +622,124 @@ class MultiBotCoordinator {
       return { success: false, error: 'Nenhum contacto disponível para envio' };
     }
 
-    // Divide contactos em fatias disjuntas entre todos os bots conectados
-    const shards = connected.map(() => []);
-    normalized.forEach((phone, idx) => {
-      shards[idx % connected.length].push(phone);
-    });
+    if (this.sharedPvProcessing) {
+      if (fromJid && mainBot?.sock) {
+        await mainBot.sock.sendMessage(fromJid, {
+          text: `⚠️ Já existe um disparo PV Multi-Bot em andamento (${this.sharedPvProgress.current}/${this.sharedPvProgress.total}). Use \`!pararpv\` para cancelar.`
+        });
+      }
+      return { success: false, error: 'Disparo PV Multi-Bot já em andamento' };
+    }
 
+    this.sharedPvProcessing = true;
+    this.abortSharedPv = false;
+    const pvQueue = [...normalized];
     const mediaLabel = getMediaTypeLabel(mediaType);
-    const shardLines = connected.map((b, i) => `• *${b.name}:* ${shards[i].length} contactos`).filter((_, i) => shards[i].length > 0);
+    const urlPreviewPayload = text ? await prepareTextMessageWithPreview(text, []) : null;
+
+    this.sharedPvProgress = {
+      active: true,
+      total: normalized.length,
+      current: 0,
+      success: 0,
+      failed: 0,
+      ddi: chosenDdi,
+      mediaType: mediaType || 'text',
+      message: text || '',
+      isPaused: false,
+      pauseRemainingSeconds: 0,
+      startedAt: new Date().toISOString()
+    };
 
     if (fromJid && mainBot?.isConnected && mainBot?.sock) {
       await mainBot.sock.sendMessage(fromJid, {
-        text: `🚀 *Disparo PV Multi-Bot (\`!divpvbot\`) Iniciado!*\n\n` +
+        text: `🚀 *Disparo PV em Fila Multi-Bot (\`!divpvbot\`) Iniciado!*\n\n` +
               `• Tipo: *${mediaLabel}*\n` +
               `• DDI aplicado: *+${chosenDdi}*\n` +
-              `• Contactos a enviar: *${normalized.length}*\n` +
+              `• Contactos na fila: *${normalized.length}*\n` +
               (skippedSicroPre > 0 ? `• ⏭️ Já enviados (SICRO): *${skippedSicroPre}*\n` : '') +
-              `• Pausa anti-ban: *10 minutos a cada 10 disparos por bot*\n\n` +
-              `${shardLines.join('\n')}\n\n_Use \`!pararpv\` para cancelar._`
+              `• Bots ativos em paralelo: *${connected.length}*\n` +
+              `• Pausa anti-ban: *10 minutos a cada ${PV_BATCH_SIZE} disparos por bot*\n\n_Use \`!pararpv\` para cancelar._`
       });
     }
 
-    const results = await Promise.all(
-      connected.map(async (bot, idx) => {
-        if (shards[idx].length === 0) {
-          return { bot, res: { sucessos: 0, falhas: 0, skipped: 0, total: 0 } };
+    const perBotStats = new Map(connected.map((b) => [b.id, { name: b.name, ok: 0, fail: 0, skip: 0 }]));
+    let totalSuccess = 0;
+    let totalFailed = 0;
+
+    const runPvWorker = async (bot) => {
+      let sentSincePause = 0;
+      let attempts = 0;
+
+      while (!this.abortSharedPv && !bot.destroyed && bot.isConnected && !bot.abortPvBroadcast) {
+        if (attempts > 0) {
+          if (sentSincePause >= PV_BATCH_SIZE) {
+            sentSincePause = 0;
+            const totalWaitSec = Math.floor(PV_PAUSE_MS / 1000);
+            bot.pvBroadcastProgress.isPaused = true;
+            bot.pvBroadcastProgress.pauseRemainingSeconds = totalWaitSec;
+            for (let sec = totalWaitSec; sec > 0; sec--) {
+              if (this.abortSharedPv || bot.abortPvBroadcast || pvQueue.length === 0 || !bot.isConnected) break;
+              bot.pvBroadcastProgress.pauseRemainingSeconds = sec;
+              await sleep(1000);
+            }
+            bot.pvBroadcastProgress.isPaused = false;
+            bot.pvBroadcastProgress.pauseRemainingSeconds = 0;
+          } else {
+            const innerDelay = Math.floor(Math.random() * 3000) + 4000;
+            for (let ms = 0; ms < innerDelay; ms += 500) {
+              if (this.abortSharedPv || bot.abortPvBroadcast || pvQueue.length === 0 || !bot.isConnected) break;
+              await sleep(500);
+            }
+          }
         }
-        const res = await bot.executePvBroadcast({
+
+        if (this.abortSharedPv || bot.abortPvBroadcast || pvQueue.length === 0 || !bot.isConnected) break;
+
+        const phone = pvQueue.shift();
+        if (!phone) break;
+
+        attempts++;
+        this.sharedPvProgress.current++;
+        const st = perBotStats.get(bot.id);
+
+        const res = await bot.sendSinglePvContact({
+          phone,
           text,
-          ddi: chosenDdi,
-          contacts: shards[idx],
           mediaBuffer,
           mediaType,
           mimeType,
           fileName,
-          fromJid: null,
-          silentStartEnd: true
+          urlPreviewPayload
         });
-        return { bot, res };
-      })
-    );
 
-    let totalSuccess = 0;
-    let totalFailed = 0;
-    const perBotLines = results.map(({ bot, res }) => {
-      totalSuccess += res.sucessos || 0;
-      totalFailed += res.falhas || 0;
-      return `• *${bot.name}:* ${res.sucessos || 0} ok / ${res.falhas || 0} falhas`;
-    });
+        if (res.status === 'skipped') {
+          st.skip++;
+        } else if (res.status === 'success') {
+          st.ok++;
+          sentSincePause++;
+          totalSuccess++;
+          this.sharedPvProgress.success = totalSuccess;
+        } else {
+          st.fail++;
+          totalFailed++;
+          this.sharedPvProgress.failed = totalFailed;
+        }
+      }
+    };
+
+    try {
+      await Promise.all(connected.map((bot) => runPvWorker(bot)));
+    } finally {
+      this.sharedPvProcessing = false;
+      this.sharedPvProgress.active = false;
+      this.sharedPvProgress.isPaused = false;
+      this.sharedPvProgress.pauseRemainingSeconds = 0;
+    }
+
+    const perBotLines = Array.from(perBotStats.values()).map(
+      (s) => `• *${s.name}:* ${s.ok} ok / ${s.fail} falhas`
+    );
 
     if (fromJid && mainBot?.isConnected && mainBot?.sock) {
       try {
@@ -585,14 +875,14 @@ const server = http.createServer(async (req, res) => {
           }
           const extracted = extractInviteCodes(textToParse);
 
-          if (syncManager.isMultiEnabled()) {
-            const distRes = await coordinator.distributeGroupLinks(extracted, mainBot.rdbTargetJid || null);
+          if (syncManager.isMultiEnabled() || (syncManager.isSicroEnabled() && mainBot.rdbModeEnabled)) {
+            const distRes = await coordinator.enqueueAndRunSharedGroups(extracted, mainBot.rdbTargetJid || null);
             sendJson(res, 200, {
               success: true,
               extractedCount: extracted.length,
               addedCount: distRes.addedCount,
               skippedSicro: distRes.skippedCount,
-              multiDistributed: true
+              sharedQueueStarted: true
             });
             return;
           }
@@ -656,7 +946,11 @@ const server = http.createServer(async (req, res) => {
         const totalPending = dbTotalPending || localRes.totalPending;
 
         if (targetBot.rdbModeEnabled && addedCount > 0 && targetBot.isConnected && !targetBot.queueManager.isScheduledWaitActive()) {
-          setImmediate(() => targetBot.processHybridQueue(targetBot.rdbTargetJid));
+          if (targetBot.id === 'main' && (syncManager.isSicroEnabled() || syncManager.isMultiEnabled())) {
+            setImmediate(() => coordinator.runSharedGroupQueueFromDb(targetBot.rdbTargetJid));
+          } else {
+            setImmediate(() => targetBot.processHybridQueue(targetBot.rdbTargetJid));
+          }
         }
 
         sendJson(res, 200, { success: true, addedCount, totalPending });
@@ -679,7 +973,8 @@ const server = http.createServer(async (req, res) => {
 
     // DELETE /api/links
     if (pathname === '/api/links' && method === 'DELETE') {
-      const botsTarget = syncManager.isMultiEnabled() ? coordinator.getBots() : [mainBot];
+      coordinator.stopSharedGroupQueue();
+      const botsTarget = (syncManager.isMultiEnabled() || syncManager.isSicroEnabled()) ? coordinator.getBots() : [mainBot];
       let deletedCount = 0;
       for (const b of botsTarget) {
         b.abortProcessing = true;
@@ -708,6 +1003,9 @@ const server = http.createServer(async (req, res) => {
             name: b.name,
             isMain: b.isMain,
             isConnected: b.isConnected,
+            qrStopped: Boolean(b.qrStopped),
+            qrCycleCount: b.qrCycleCount || 0,
+            maxQrCycles: b.maxQrCycles || 2,
             phoneNumber: b.phoneNumber,
             ownerNumbers: b.ownerNumbers,
             autoRespMode: b.autoRespMode,
@@ -715,6 +1013,7 @@ const server = http.createServer(async (req, res) => {
             isBroadcasting: b.isBroadcasting,
             isPvBroadcasting: b.isPvBroadcasting,
             latestQR: qrUrl,
+            latestPairingCode: b.latestPairingCode || null,
             stats: bStats
           };
         })
@@ -723,8 +1022,10 @@ const server = http.createServer(async (req, res) => {
       const mainPayload = botsPayload.find((b) => b.id === 'main') || botsPayload[0];
       const pvNorm = mainBot.getNormalizedPvContacts();
       const anyGroupBroadcast = bots.some((b) => b.isBroadcasting);
-      const anyPvBroadcast = bots.some((b) => b.isPvBroadcasting);
-      const activePvProg = bots.find((b) => b.pvBroadcastProgress?.active)?.pvBroadcastProgress || mainBot.pvBroadcastProgress;
+      const anyPvBroadcast = coordinator.sharedPvProcessing || bots.some((b) => b.isPvBroadcasting);
+      const activePvProg = coordinator.sharedPvProgress?.active
+        ? coordinator.sharedPvProgress
+        : (bots.find((b) => b.pvBroadcastProgress?.active)?.pvBroadcastProgress || mainBot.pvBroadcastProgress);
       const activeGroupProg = bots.find((b) => b.broadcastProgress?.active)?.broadcastProgress || mainBot.broadcastProgress;
 
       sendJson(res, 200, {
@@ -749,7 +1050,12 @@ const server = http.createServer(async (req, res) => {
           preview: pvNorm.contacts.slice(0, 5),
           updatedAt: mainBot.pvContactsState.updatedAt || null
         },
-        isProcessing: mainBot.isProcessing,
+        isProcessing: mainBot.isProcessing || coordinator.sharedGroupProcessing,
+        sharedQueue: {
+          active: coordinator.sharedGroupProcessing,
+          remainingInMemory: coordinator.sharedActiveItems.length,
+          ...coordinator.sharedActiveStats
+        },
         isScheduledWaitActive: mainBot.queueManager.isScheduledWaitActive(),
         nextScheduledRun: mainBot.queueManager.getNextScheduledRun(),
         latestQR: mainPayload?.latestQR || null,
@@ -930,15 +1236,17 @@ const server = http.createServer(async (req, res) => {
           }
 
           if (body.action === 'process') {
-            const targets = syncManager.isMultiEnabled() ? coordinator.getConnectedBots() : [mainBot];
-            for (const b of targets) {
-              setImmediate(() => b.processHybridQueue(b.rdbTargetJid || 'web@system'));
+            if (syncManager.isSicroEnabled() || syncManager.isMultiEnabled()) {
+              setImmediate(() => coordinator.runSharedGroupQueueFromDb(mainBot.rdbTargetJid || null));
+            } else {
+              setImmediate(() => mainBot.processHybridQueue(mainBot.rdbTargetJid || 'web@system'));
             }
             sendJson(res, 200, { success: true, message: 'Processamento iniciado' });
             return;
           }
 
           if (body.action === 'stop') {
+            coordinator.stopSharedGroupQueue();
             for (const b of coordinator.getBots()) {
               b.abortProcessing = true;
               b.isProcessing = false;
@@ -967,7 +1275,7 @@ const server = http.createServer(async (req, res) => {
           }
 
           if (body.action === 'createBot') {
-            const created = coordinator.createSecondaryBot(null);
+            const created = coordinator.createSecondaryBot(null, body.phoneNumber || null);
             sendJson(res, 200, { success: true, botId: created.id, name: created.name });
             return;
           }
@@ -1116,6 +1424,7 @@ const server = http.createServer(async (req, res) => {
           }
 
           if (body.action === 'stopPvBroadcast' || body.action === 'stopAllPvBroadcasts') {
+            coordinator.abortSharedPv = true;
             for (const b of coordinator.getBots()) {
               b.abortPvBroadcast = true;
               b.isPvBroadcasting = false;
@@ -1136,7 +1445,7 @@ const server = http.createServer(async (req, res) => {
 
           if (body.action === 'requestPairingCode') {
             const targetBot = coordinator.bots.get(body.botId || 'main') || mainBot;
-            const rawPhone = (body.phoneNumber || '').toString().replace(/\D/g, '');
+            const rawPhone = (body.phoneNumber || '').toString().replace(/\D/g, '').replace(/^00/, '');
             if (!rawPhone || rawPhone.length < 9) {
               sendJson(res, 400, { success: false, error: 'Número de telefone inválido com DDI.' });
               return;
@@ -1145,18 +1454,15 @@ const server = http.createServer(async (req, res) => {
               sendJson(res, 400, { success: false, error: 'Este bot já está conectado!' });
               return;
             }
-            if (!targetBot.sock) {
-              sendJson(res, 400, { success: false, error: 'Socket ainda iniciando. Tente em instantes.' });
+            if (targetBot.qrStopped || !targetBot.sock) {
+              await targetBot.resetSession(rawPhone);
+              sendJson(res, 200, { success: true, queued: true, message: 'Reiniciando socket para gerar código...' });
               return;
             }
 
             try {
-              targetBot.isRequestingPairing = true;
-              targetBot.pairingCodeError = null;
-              const code = await targetBot.sock.requestPairingCode(rawPhone);
-              targetBot.latestPairingCode = code;
-              targetBot.isRequestingPairing = false;
-              sendJson(res, 200, { success: true, pairingCode: code });
+              const resCode = await targetBot.triggerPairingCodeDelivery(rawPhone);
+              sendJson(res, resCode.success ? 200 : 500, resCode);
             } catch (pErr) {
               targetBot.isRequestingPairing = false;
               targetBot.pairingCodeError = pErr.message;
@@ -1197,15 +1503,19 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, '0.0.0.0', async () => {
-  console.log(`🌐 Servidor Web & API REST rodando na porta ${PORT} (0.0.0.0)`);
-  try {
-    await initDb();
-  } catch (err) {
-    console.warn('⚠️ PostgreSQL offline na inicialização, usando fila local:', err.message);
-  }
-  await coordinator.startAll();
-});
+export { MultiBotCoordinator, coordinator };
+
+if (process.env.WHABOT_NO_AUTOSTART !== '1') {
+  server.listen(PORT, '0.0.0.0', async () => {
+    console.log(`🌐 Servidor Web & API REST rodando na porta ${PORT} (0.0.0.0)`);
+    try {
+      await initDb();
+    } catch (err) {
+      console.warn('⚠️ PostgreSQL offline na inicialização, usando fila local:', err.message);
+    }
+    await coordinator.startAll();
+  });
+}
 
 process.on('uncaughtException', (err) => {
   console.error('⚠️ [Process] Exceção não capturada interceptada:', err);

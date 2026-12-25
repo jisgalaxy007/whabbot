@@ -488,18 +488,26 @@ export function renderDashboardHtml({
         return;
       }
 
-      const hash = secondary.map(b => [b.id, b.isConnected, b.phoneNumber, (b.ownerNumbers || []).join(','), b.latestQR ? b.latestQR.slice(0, 32) : '', b.autoRespMode, b.stats?.pending, b.stats?.success].join('|')).join('||');
+      const hash = secondary.map(b => [b.id, b.isConnected, b.qrStopped, b.latestPairingCode || '', b.phoneNumber, (b.ownerNumbers || []).join(','), b.latestQR ? b.latestQR.slice(0, 32) : '', b.autoRespMode, b.stats?.pending, b.stats?.success].join('|')).join('||');
       if (container.dataset.hash === hash) return;
       container.dataset.hash = hash;
 
       container.innerHTML = secondary.map(b => {
         const statusHtml = b.isConnected
           ? '<span class="badge badge-success">🟢 +' + (b.phoneNumber || 'online') + '</span>'
-          : (b.latestQR ? '<span class="badge badge-warning">🟡 Aguardando QR</span>' : '<span class="badge badge-info">⏳ Conectando...</span>');
+          : (b.qrStopped
+              ? '<span class="badge badge-warning">⏸️ QR Expirado (Pausado)</span>'
+              : (b.latestQR ? '<span class="badge badge-warning">🟡 Aguardando QR</span>' : '<span class="badge badge-info">⏳ Conectando...</span>'));
+
+        const pairingHtml = (!b.isConnected && b.latestPairingCode)
+          ? '<div style="text-align:center;background:var(--wa-panel);border:1px dashed var(--wa-green);border-radius:8px;padding:8px;"><div style="font-size:0.72rem;color:var(--wa-text-muted);">Código de Pareamento:</div><div style="font-size:1.25rem;font-weight:800;letter-spacing:4px;color:var(--wa-green);font-family:monospace;">' + b.latestPairingCode + '</div></div>'
+          : '';
 
         const qrHtml = (!b.isConnected && b.latestQR)
           ? '<img class="bot-card-qr" src="' + b.latestQR + '" alt="QR ' + b.id + '"><div style="text-align:center;font-size:0.75rem;color:var(--wa-text-muted);">Escaneie no WhatsApp secundário</div>'
-          : '';
+          : (!b.isConnected && b.qrStopped
+              ? '<div style="text-align:center;font-size:0.78rem;color:var(--wa-yellow);padding:6px;background:rgba(255,188,17,0.1);border-radius:6px;">Limite de QR atingido para economizar recursos. Clique em <b>Novo QR</b> ou conecte por código.</div>'
+              : '');
 
         const ownerVal = (b.ownerNumbers || []).join(', ');
         return '<div class="bot-card">' +
@@ -508,6 +516,7 @@ export function renderDashboardHtml({
             statusHtml +
           '</div>' +
           qrHtml +
+          pairingHtml +
           '<div style="font-size:0.78rem;color:var(--wa-text-muted);">' +
             'Grupos fila: <b>' + (b.stats?.pending || 0) + '</b> pend. / <b style="color:#25d366;">' + (b.stats?.success || 0) + '</b> ok • AutoResp: <b>' + (b.autoRespMode || 'off').toUpperCase() + '</b>' +
           '</div>' +
@@ -517,6 +526,7 @@ export function renderDashboardHtml({
           '</div>' +
           '<div style="display:flex;gap:6px;">' +
             '<button type="button" class="btn-sec" style="flex:1;padding:6px 8px;font-size:0.78rem;" onclick="resetBotSession(\\'' + b.id + '\\')">🔄 Novo QR</button>' +
+            (!b.isConnected ? '<button type="button" class="btn-blue" style="flex:1;padding:6px 8px;font-size:0.78rem;" onclick="pairSecondaryBot(\\'' + b.id + '\\')">🔑 Código</button>' : '') +
             '<button type="button" class="btn-danger" style="flex:1;padding:6px 8px;font-size:0.78rem;" onclick="removeSecondaryBot(\\'' + b.id + '\\')">🗑️ Remover</button>' +
           '</div>' +
         '</div>';
@@ -533,6 +543,15 @@ export function renderDashboardHtml({
     window.resetBotSession = async function(botId) {
       if (!confirm('Gerar novo QR Code para ' + botId + '?')) return;
       await triggerApi({ action: 'resetSession', botId }, '🔄 Reiniciando sessão de ' + botId + '...');
+    };
+
+    window.pairSecondaryBot = async function(botId) {
+      const num = prompt('Digite o número do WhatsApp secundário com DDI (ex: 258841234567):');
+      if (!num || !num.trim()) return;
+      const d = await triggerApi({ action: 'requestPairingCode', botId, phoneNumber: num.trim() }, '🔐 Solicitando código...');
+      if (d && d.pairingCode) {
+        alert('Código de pareamento para ' + botId + ': ' + d.pairingCode);
+      }
     };
 
     window.removeSecondaryBot = async function(botId) {
@@ -565,7 +584,11 @@ export function renderDashboardHtml({
 
         const procBadge = document.getElementById('proc-badge');
         procBadge.className = 'badge ' + (d.isProcessing ? 'badge-active' : 'badge-info');
-        procBadge.innerHTML = d.isProcessing ? '⚡ Processando...' : '⏸️ Fila Espera';
+        if (d.sharedQueue?.active) {
+          procBadge.innerHTML = '⚡ Fila Compartilhada (' + (d.sharedQueue.botsCount || 1) + ' bots • ' + (d.sharedQueue.remainingInMemory || 0) + ' rest.)';
+        } else {
+          procBadge.innerHTML = d.isProcessing ? '⚡ Processando...' : '⏸️ Fila Espera';
+        }
 
         const rdbBadge = document.getElementById('rdb-badge');
         rdbBadge.className = 'badge ' + (d.rdbModeEnabled ? 'badge-info' : 'badge-warning');

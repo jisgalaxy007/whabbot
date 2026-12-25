@@ -284,6 +284,11 @@ export class BotInstance {
     this.cronTask = null;
 
     this.qrSentCount = 0;
+    this.qrCycleCount = 0;
+    this.maxQrCycles = 2;
+    this.qrStopped = false;
+    this.isRegistered = false;
+    this.pendingPairingPhone = null;
     this.awaitingOwnerNotified = false;
     this.pendingOwnerPrompts = new Map(); // Apenas no bot principal: creatorJid -> secondaryBotId
 
@@ -447,6 +452,108 @@ export class BotInstance {
     return String(rawCandidate || '').split('@')[0].split(':')[0].replace(/\D/g, '');
   }
 
+  getDashboardUrl() {
+    if (process.env.DASHBOARD_URL) return process.env.DASHBOARD_URL.replace(/\/+$/, '');
+    const host = process.env.PUBLIC_HOST || '13.140.211.75';
+    const port = process.env.PORT || 3005;
+    return `http://${host}:${port}/`;
+  }
+
+  async notifyCreatorText(message) {
+    const mainBot = this.coordinator?.getMainBot?.();
+    if (!this.creatorJid || !mainBot?.isConnected || !mainBot?.sock) return false;
+    try {
+      await mainBot.sock.sendMessage(this.creatorJid, { text: message });
+      return true;
+    } catch (err) {
+      console.error(`❌ Erro ao notificar criador no WhatsApp (${this.name}):`, err.message);
+      return false;
+    }
+  }
+
+  async sendQrToCreatorWithFallback(qr) {
+    const mainBot = this.coordinator?.getMainBot?.();
+    if (!this.creatorJid || !mainBot?.isConnected || !mainBot?.sock) return;
+    if (this.qrSentCount >= 3) return;
+
+    this.qrSentCount++;
+    const attemptNum = this.qrSentCount;
+    const caption =
+      `📲 *QR Code — ${this.name}* (\`${this.id}\`) [${attemptNum}/3]\n\n` +
+      `Escaneie com o WhatsApp secundário:\n*Aparelhos Conectados > Conectar um Aparelho*\n\n` +
+      `💡 _Sem conseguir ler o QR? Envie \`/codigobot ${this.id} 258XXXXXXXXX\` para conectar por código de 8 dígitos._\n` +
+      `_Após conectar, irei solicitar o número do dono autorizado deste bot._`;
+
+    let qrBuffer = null;
+    try {
+      qrBuffer = await QRCode.toBuffer(qr, { width: 420, margin: 2 });
+    } catch (bufErr) {
+      console.error(`❌ Erro ao gerar buffer do QR para ${this.name}:`, bufErr.message);
+    }
+
+    if (qrBuffer) {
+      for (let sendTry = 0; sendTry < 2; sendTry++) {
+        try {
+          await mainBot.sock.sendMessage(this.creatorJid, { image: qrBuffer, caption });
+          return;
+        } catch (qrErr) {
+          console.error(`❌ Erro ao enviar QR no WhatsApp para ${this.name} (tentativa ${sendTry + 1}):`, qrErr.message);
+          if (sendTry === 0) await sleep(1200);
+        }
+      }
+    }
+
+    // Fallback em texto quando o upload de mídia falhar no WhatsApp
+    await this.notifyCreatorText(
+      `⚠️ *${this.name}* (\`${this.id}\`): o QR Code foi gerado, mas o WhatsApp falhou temporariamente ao enviar a imagem [${attemptNum}/3].\n\n` +
+      `• 🌐 Veja e escaneie pelo painel: ${this.getDashboardUrl()}\n` +
+      `• 🔐 Ou conecte sem QR digitando:\n  \`/codigobot ${this.id} 258XXXXXXXXX\``
+    );
+  }
+
+  async triggerPairingCodeDelivery(phoneDigits) {
+    const cleanPhone = String(phoneDigits || '').replace(/\D/g, '').replace(/^00/, '');
+    if (!cleanPhone || cleanPhone.length < 8) {
+      return { success: false, error: 'Número inválido' };
+    }
+    if (this.isConnected) {
+      return { success: false, error: 'Bot já conectado' };
+    }
+    if (!this.sock) {
+      this.pendingPairingPhone = cleanPhone;
+      return { success: true, queued: true };
+    }
+
+    try {
+      this.isRequestingPairing = true;
+      this.pairingCodeError = null;
+      const code = await this.sock.requestPairingCode(cleanPhone);
+      this.latestPairingCode = code;
+      this.isRequestingPairing = false;
+
+      if (!this.isMain) {
+        await this.notifyCreatorText(
+          `🔐 *Código de Pareamento — ${this.name}* (\`${this.id}\`)\n\n` +
+          `• 📱 Número: *+${cleanPhone}*\n` +
+          `• 🔑 Código: *\`${code}\`*\n\n` +
+          `No WhatsApp secundário vá em:\n*Aparelhos Conectados > Conectar um Aparelho > Conectar com número de telefone* e digite o código acima.\n\n` +
+          `_Após conectar, irei solicitar o número do dono autorizado deste bot._`
+        );
+      }
+      return { success: true, pairingCode: code };
+    } catch (err) {
+      this.isRequestingPairing = false;
+      this.pairingCodeError = err.message;
+      if (!this.isMain) {
+        await this.notifyCreatorText(
+          `❌ Falha ao gerar código de pareamento para *${this.name}* (\`${this.id}\`): ${err.message}\n` +
+          `Tente \`/reconectar ${this.id}\` ou acesse: ${this.getDashboardUrl()}`
+        );
+      }
+      return { success: false, error: err.message };
+    }
+  }
+
   async start() {
     if (this.destroyed) return;
     if (this.reconnectTimer) {
@@ -461,7 +568,9 @@ export class BotInstance {
       fs.mkdirSync(this.authPath, { recursive: true });
     }
 
+    this.qrStopped = false;
     const { state, saveCreds } = await useMultiFileAuthState(this.authPath);
+    this.isRegistered = Boolean(state.creds?.registered);
 
     let waVersion;
     try {
@@ -495,22 +604,14 @@ export class BotInstance {
         if (this.isMain) {
           console.log('\n📲 [Bot Principal] QR CODE DISPONÍVEL (Conecte na Dashboard ou via Pairing Code):\n');
           qrcodeTerminal.generate(qr, { small: true });
+        } else if (this.pendingPairingPhone) {
+          const phoneForCode = this.pendingPairingPhone;
+          this.pendingPairingPhone = null;
+          console.log(`🔐 [${this.name}] Solicitando código de pareamento para +${phoneForCode}...`);
+          await this.triggerPairingCodeDelivery(phoneForCode);
         } else {
           console.log(`📲 [${this.name}] QR Code gerado para conexão secundária.`);
-          // Se foi criado via /criarbot no bot principal, envia a imagem do QR no chat do criador (máx 3 envios por ciclo)
-          const mainBot = this.coordinator?.getMainBot?.();
-          if (this.creatorJid && mainBot?.isConnected && mainBot?.sock && this.qrSentCount < 3) {
-            this.qrSentCount++;
-            try {
-              const qrBuffer = await QRCode.toBuffer(qr, { width: 420, margin: 2 });
-              await mainBot.sock.sendMessage(this.creatorJid, {
-                image: qrBuffer,
-                caption: `📲 *QR Code — ${this.name}* (\`${this.id}\`)\n\nEscaneie com o WhatsApp secundário:\n*Aparelhos Conectados > Conectar um Aparelho*\n\n_Após conectar, irei solicitar o número do dono autorizado deste bot._`
-              });
-            } catch (qrErr) {
-              console.error(`❌ Erro ao enviar QR no WhatsApp para ${this.name}:`, qrErr.message);
-            }
-          }
+          await this.sendQrToCreatorWithFallback(qr);
         }
       }
 
@@ -530,8 +631,42 @@ export class BotInstance {
 
         console.log(`⚠️ [${this.name}] Conexão fechada. Motivo: ${lastDisconnect?.error?.message || 'Desconhecido'} [StatusCode: ${statusCode}]`);
 
+        // Para bots secundários ainda NÃO pareados, limita a geração de QR para economizar recursos
+        if (!this.isMain && !this.isRegistered) {
+          this.qrCycleCount++;
+          const stopNow =
+            isLoggedOut ||
+            statusCode === 401 ||
+            statusCode === 403 ||
+            this.qrCycleCount >= this.maxQrCycles;
+
+          if (stopNow) {
+            this.qrStopped = true;
+            this.reconnectTimer = null;
+            try {
+              if (fs.existsSync(this.authPath)) {
+                fs.rmSync(this.authPath, { recursive: true, force: true });
+              }
+            } catch (e) {}
+            console.log(`🛑 [${this.name}] Limite de ciclos QR atingido (${this.qrCycleCount}/${this.maxQrCycles}). Geração pausada.`);
+            await this.notifyCreatorText(
+              `⏸️ *${this.name}* (\`${this.id}\`) pausado: o QR Code expirou sem leitura após *${this.qrCycleCount}* ciclo(s).\n\n` +
+              `• 🔄 Para gerar novo QR: \`/reconectar ${this.id}\`\n` +
+              `• 🔐 Para conectar com código de 8 dígitos: \`/codigobot ${this.id} 258XXXXXXXXX\`\n` +
+              `• 🗑️ Para apagar este bot: \`/removerbot ${this.id}\``
+            );
+            return;
+          }
+
+          this.reconnectTimer = setTimeout(() => this.start(), 3000);
+          return;
+        }
+
         if (isLoggedOut || statusCode === 401 || statusCode === 403) {
           console.log(`🗑️ [${this.name}] Sessão encerrada. Limpando credenciais antigas...`);
+          this.isRegistered = false;
+          this.qrCycleCount = 0;
+          this.qrSentCount = 0;
           try {
             if (fs.existsSync(this.authPath)) {
               fs.rmSync(this.authPath, { recursive: true, force: true });
@@ -543,9 +678,13 @@ export class BotInstance {
         }
       } else if (connection === 'open') {
         this.isConnected = true;
+        this.isRegistered = true;
+        this.qrStopped = false;
+        this.qrCycleCount = 0;
         this.latestQR = null;
         this.latestPairingCode = null;
         this.qrSentCount = 0;
+        this.pendingPairingPhone = null;
         this.phoneNumber = sock.user?.id?.split(':')[0]?.split('@')[0] || '';
 
         console.log(`✅ [${this.name}] Conectado com sucesso! Número: +${this.phoneNumber || 'desconhecido'}`);
@@ -607,11 +746,15 @@ export class BotInstance {
     }
   }
 
-  async resetSession() {
+  async resetSession(pairingPhone = null) {
     this.isConnected = false;
+    this.isRegistered = false;
+    this.qrStopped = false;
+    this.qrCycleCount = 0;
     this.latestQR = null;
     this.latestPairingCode = null;
     this.qrSentCount = 0;
+    this.pendingPairingPhone = pairingPhone ? String(pairingPhone).replace(/\D/g, '').replace(/^00/, '') : null;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -822,6 +965,57 @@ export class BotInstance {
     }
 
     return { success: true, total: openGroups.length, sucessos, falhas, skipped };
+  }
+
+  async sendSinglePvContact({
+    phone,
+    text = '',
+    mediaBuffer = null,
+    mediaType = null,
+    mimeType = null,
+    fileName = '',
+    urlPreviewPayload = null
+  }) {
+    if (this.syncManager.isSicroEnabled() && this.syncManager.isPvPhoneSent(phone)) {
+      return { status: 'skipped' };
+    }
+
+    let targetJid = `${phone}@s.whatsapp.net`;
+    try {
+      let isRegistered = true;
+      try {
+        const waCheck = await this.sock.onWhatsApp(targetJid);
+        if (Array.isArray(waCheck) && waCheck.length > 0) {
+          if (waCheck[0].exists === false) {
+            isRegistered = false;
+          } else if (waCheck[0].jid) {
+            targetJid = waCheck[0].jid;
+          }
+        }
+      } catch (e) {}
+
+      if (!isRegistered) {
+        return { status: 'failed', reason: 'Sem WhatsApp' };
+      }
+
+      if (this.syncManager.isSicroEnabled()) {
+        this.syncManager.markPvPhoneSent(phone, this.id);
+      }
+
+      await sendUniversalMessage(this.sock, targetJid, {
+        text,
+        mediaBuffer,
+        mediaType,
+        mimeType,
+        fileName,
+        mentions: [],
+        urlPreviewPayload
+      });
+
+      return { status: 'success' };
+    } catch (e) {
+      return { status: 'failed', reason: e.message };
+    }
   }
 
   async executePvBroadcast({
@@ -1352,10 +1546,81 @@ export class BotInstance {
             });
             continue;
           }
-          const created = this.coordinator.createSecondaryBot(fromJid);
+          const rawArg = trimmedText.replace(/^[!/.]criarbot\s*/i, '').replace(/\D/g, '').replace(/^00/, '');
+          const normPhone = rawArg.length >= 8
+            ? (rawArg.length <= 9 ? normalizePhoneNumber(rawArg, this.pvContactsState.ddi || '258') : rawArg)
+            : null;
+          const created = this.coordinator.createSecondaryBot(fromJid, normPhone);
           await sock.sendMessage(fromJid, {
-            text: `⏳ Criando *${created.name}* (\`${created.id}\`)...\nGerando QR Code de conexão, aguarde alguns segundos!`
+            text: normPhone
+              ? `⏳ Criando *${created.name}* (\`${created.id}\`)...\n🔐 Gerando código de pareamento de 8 dígitos para *+${normPhone}*, aguarde alguns segundos!`
+              : `⏳ Criando *${created.name}* (\`${created.id}\`)...\n📲 Gerando QR Code (máx. *2 ciclos / 3 envios*), aguarde alguns segundos!\n\n💡 _Se preferir parear por número sem QR, envie \`/codigobot ${created.id} 258XXXXXXXXX\`_`
           });
+          continue;
+        }
+
+        if (/^[!/.](codigobot)(?:\s|$)/i.test(lowerText)) {
+          if (!this.isMain) {
+            await sock.sendMessage(fromJid, { text: `⛔ Apenas o Bot Principal pode parear bots secundários.` });
+            continue;
+          }
+          const parts = trimmedText.replace(/^[!/.]codigobot\s*/i, '').trim().split(/\s+/);
+          const targetId = parts[0];
+          const rawPhone = (parts[1] || '').replace(/\D/g, '').replace(/^00/, '');
+          if (!targetId || rawPhone.length < 8) {
+            await sock.sendMessage(fromJid, { text: `⚠️ Uso: \`/codigobot bot_2 258841234567\`` });
+            continue;
+          }
+          const targetBot = this.coordinator.bots.get(targetId);
+          if (!targetBot || targetBot.isMain) {
+            await sock.sendMessage(fromJid, { text: `❌ Bot secundário \`${targetId}\` não encontrado.` });
+            continue;
+          }
+          if (targetBot.isConnected) {
+            await sock.sendMessage(fromJid, { text: `✅ *${targetBot.name}* (\`${targetId}\`) já está conectado.` });
+            continue;
+          }
+          const normPhone = rawPhone.length <= 9 ? normalizePhoneNumber(rawPhone, this.pvContactsState.ddi || '258') : rawPhone;
+          targetBot.creatorJid = fromJid;
+          this.syncManager.updateBotEntry(targetId, { creatorJid: fromJid });
+
+          await sock.sendMessage(fromJid, {
+            text: `🔐 Solicitando código de pareamento de 8 dígitos para *${targetBot.name}* (\`${targetId}\`) no número *+${normPhone}*...`
+          });
+
+          if (targetBot.sock && !targetBot.qrStopped) {
+            await targetBot.triggerPairingCodeDelivery(normPhone);
+          } else {
+            await targetBot.resetSession(normPhone);
+          }
+          continue;
+        }
+
+        if (/^[!/.](reconectar|qr)(?:\s|$)/i.test(lowerText)) {
+          if (!this.isMain) {
+            await sock.sendMessage(fromJid, { text: `⛔ Apenas o Bot Principal pode reconectar bots secundários.` });
+            continue;
+          }
+          const targetId = trimmedText.replace(/^[!/.](reconectar|qr)\s*/i, '').trim();
+          if (!targetId || targetId === 'main') {
+            await sock.sendMessage(fromJid, { text: `⚠️ Uso: \`/reconectar bot_2\`` });
+            continue;
+          }
+          const targetBot = this.coordinator.bots.get(targetId);
+          if (!targetBot || targetBot.isMain) {
+            await sock.sendMessage(fromJid, { text: `❌ Bot secundário \`${targetId}\` não encontrado.` });
+            continue;
+          }
+          if (targetBot.isConnected) {
+            await sock.sendMessage(fromJid, { text: `✅ *${targetBot.name}* (\`${targetId}\`) já está conectado.` });
+            continue;
+          }
+          targetBot.creatorJid = fromJid;
+          this.syncManager.updateBotEntry(targetId, { creatorJid: fromJid });
+          await sock.sendMessage(fromJid, {
+            text: `🔄 Reiniciando conexão QR de *${targetBot.name}* (\`${targetId}\`)... Aguarde alguns segundos!`
+          });
+          await targetBot.resetSession();
           continue;
         }
 
@@ -1367,7 +1632,9 @@ export class BotInstance {
           const bots = this.coordinator.getBots();
           const syncSum = this.syncManager.getSummary();
           const lines = bots.map((b, idx) => {
-            const st = b.isConnected ? `🟢 +${b.phoneNumber || 'online'}` : (b.latestQR ? '🟡 Aguardando QR' : '🔴 Offline');
+            const st = b.isConnected
+              ? `🟢 +${b.phoneNumber || 'online'}`
+              : (b.qrStopped ? '⏸️ QR Pausado (`/reconectar`)' : (b.latestQR ? '🟡 Aguardando QR' : '🔴 Offline'));
             const owner = b.isMain ? 'Bot Mãe (Admin)' : (b.ownerNumbers.length > 0 ? `+${b.ownerNumbers.join(', +')}` : '⚠️ Sem dono');
             return `${idx + 1}. *${b.name}* (\`${b.id}\`)\n   • Status: ${st}\n   • Dono PV: ${owner}\n   • AutoResp: *${b.autoRespMode.toUpperCase()}*`;
           }).join('\n\n');
@@ -1536,14 +1803,16 @@ export class BotInstance {
 
           const multiSection = this.isMain
             ? `\n🤖 *Multi-Bot (Bot Principal):*\n` +
-              `• \`/criarbot\` : Cria novo bot secundário e envia QR.\n` +
+              `• \`/criarbot [num]\` : Cria bot secundário (QR ou código).\n` +
+              `• \`/codigobot <id> <num>\` : Conecta bot com código de 8 dígitos.\n` +
+              `• \`/reconectar <id>\` : Gera novo ciclo QR se expirado.\n` +
               `• \`/bots\` : Lista todos os bots conectados e donos.\n` +
               `• \`/donobot <id> <num>\` : Altera o dono de um bot.\n` +
               `• \`/removerbot <id>\` : Remove um bot secundário.\n` +
               `• \`/sicro\` : Sincroniza grupos/PV (*${syncSum.sicroEnabled ? 'ATIVADO' : 'OFF'}*).\n` +
               `• \`/multi\` : Comandos replicados em todos bots (*${syncSum.multiEnabled ? 'ATIVADO' : 'OFF'}*).\n` +
               `• \`!divgpbot <msg>\` : Divulga nos grupos de TODOS os bots.\n` +
-              `• \`!divpvbot <dd> <msg>\` : Dispara PV dividindo entre TODOS os bots.\n`
+              `• \`!divpvbot <dd> <msg>\` : Dispara PV usando TODOS os bots em fila.\n`
             : '';
 
           const menuText = `🤖 *WHABOT (${this.name}) - MENU*
@@ -1950,31 +2219,23 @@ ${multiSection}
         // COMANDO: !entrar db
         // ---------------------------------------------------------
         if (/^[!/.]entrar db$/i.test(lowerText)) {
-          const botsTarget = (this.isMain && this.syncManager.isMultiEnabled())
-            ? this.coordinator.getConnectedBots()
-            : [this];
-
-          if (botsTarget.length > 1) {
-            await sock.sendMessage(fromJid, {
-              text: `📊 *Processamento Multi-Bot (${botsTarget.length} bots)* iniciado!`
-            });
-            for (const target of botsTarget) {
-              setImmediate(() => target.processHybridQueue(fromJid));
-            }
-          } else {
-            let pendingCount = 0;
-            try { pendingCount = await getPendingCount(this.id); } catch (e) { pendingCount = this.queueManager.getPendingItems().length; }
-
-            if (pendingCount === 0 && this.queueManager.getPendingItems().length === 0) {
-              await sock.sendMessage(fromJid, { text: `ℹ️ *Sem Links Pendentes* no momento.` });
-              continue;
-            }
-            const totalShow = Math.max(pendingCount, this.queueManager.getPendingItems().length);
-            await sock.sendMessage(fromJid, {
-              text: `📊 *Processamento de Grupos (${this.name})*\n• Links pendentes: *${totalShow}*`
-            });
-            setImmediate(() => this.processHybridQueue(fromJid));
+          if (this.isMain && (this.syncManager.isSicroEnabled() || this.syncManager.isMultiEnabled())) {
+            setImmediate(() => this.coordinator.runSharedGroupQueueFromDb(fromJid));
+            continue;
           }
+
+          let pendingCount = 0;
+          try { pendingCount = await getPendingCount(this.id); } catch (e) { pendingCount = this.queueManager.getPendingItems().length; }
+
+          if (pendingCount === 0 && this.queueManager.getPendingItems().length === 0) {
+            await sock.sendMessage(fromJid, { text: `ℹ️ *Sem Links Pendentes* no momento.` });
+            continue;
+          }
+          const totalShow = Math.max(pendingCount, this.queueManager.getPendingItems().length);
+          await sock.sendMessage(fromJid, {
+            text: `📊 *Processamento de Grupos (${this.name})*\n• Links pendentes: *${totalShow}*`
+          });
+          setImmediate(() => this.processHybridQueue(fromJid));
           continue;
         }
 
@@ -2011,9 +2272,9 @@ ${multiSection}
             continue;
           }
 
-          // No Modo Multi-Bot no Bot Principal, distribui links entre todos os bots conectados em grupos diferentes
-          if (this.isMain && this.syncManager.isMultiEnabled()) {
-            await this.coordinator.distributeGroupLinks(uniqueLinks, fromJid);
+          // Quando /sicro ou /multi está ativo no Bot Principal, coloca todos na fila compartilhada
+          if (this.isMain && (this.syncManager.isSicroEnabled() || this.syncManager.isMultiEnabled())) {
+            await this.coordinator.enqueueAndRunSharedGroups(uniqueLinks, fromJid);
             continue;
           }
 
