@@ -1299,6 +1299,7 @@ export class BotInstance {
     let limitReached = false;
     let scheduledNextRun = null;
 
+    let lastJoinedOk = false;
     for (let i = 0; i < pendingLinks.length; i++) {
       if (this.abortProcessing || this.destroyed) {
         this.isProcessing = false;
@@ -1307,10 +1308,11 @@ export class BotInstance {
 
       const item = pendingLinks[i];
 
-      if (i > 0) {
+      if (i > 0 && lastJoinedOk) {
         const delayMs = getRandomDelay(this.config.minDelaySeconds, this.config.maxDelaySeconds);
         await sleep(delayMs);
       }
+      lastJoinedOk = false;
 
       if (this.abortProcessing || this.destroyed) {
         this.isProcessing = false;
@@ -1320,7 +1322,6 @@ export class BotInstance {
       const result = await this.safeJoinWithSicro(item);
 
       if (result.skippedSicro) {
-        console.log(`   ⏭️ [${this.name}] ${result.reason}: ${item.url}`);
         try { await updateLinkStatus(item.code, 'success', 'SICRO (Outro Bot)', result.reason, this.id); } catch (e) {}
         this.queueManager.markProcessed(item.code, 'success', result.reason, 'SICRO (Outro Bot)');
         batchResults.push({ code: item.code, url: item.url, status: 'success', reason: result.reason, groupName: 'SICRO (Outro Bot)' });
@@ -1328,6 +1329,7 @@ export class BotInstance {
       }
 
       if (result.success) {
+        lastJoinedOk = true;
         console.log(`   ✅ [${this.name}] Entrou: "${result.groupName}"`);
         try { await updateLinkStatus(item.code, 'success', result.groupName, result.reason || 'Entrada efetuada', this.id); } catch (e) {}
         this.queueManager.markProcessed(item.code, 'success', result.reason, result.groupName);

@@ -17,6 +17,8 @@ export class SyncManager {
     ensureDir(DATA_DIR);
     this.syncState = this.loadSyncState();
     this.registry = this.loadRegistry();
+    this._syncSaveTimer = null;
+    this._syncDirty = false;
   }
 
   loadSyncState() {
@@ -43,10 +45,31 @@ export class SyncManager {
     };
   }
 
-  saveSyncState() {
+  saveSyncState(immediate = false) {
+    this._syncDirty = true;
+    if (immediate) {
+      this.flushSyncState();
+      return;
+    }
+    if (!this._syncSaveTimer) {
+      this._syncSaveTimer = setTimeout(() => {
+        this._syncSaveTimer = null;
+        this.flushSyncState();
+      }, 1000);
+      if (this._syncSaveTimer.unref) this._syncSaveTimer.unref();
+    }
+  }
+
+  flushSyncState() {
+    if (this._syncSaveTimer) {
+      clearTimeout(this._syncSaveTimer);
+      this._syncSaveTimer = null;
+    }
+    if (!this._syncDirty) return;
+    this._syncDirty = false;
     try {
       ensureDir(DATA_DIR);
-      fs.writeFileSync(SYNC_FILE, JSON.stringify(this.syncState, null, 2), 'utf-8');
+      fs.writeFileSync(SYNC_FILE, JSON.stringify(this.syncState), 'utf-8');
     } catch (e) {
       console.error('⚠️ Erro ao salvar sicro_sync.json:', e.message);
     }
@@ -110,7 +133,7 @@ export class SyncManager {
 
   setSicroEnabled(val) {
     this.syncState.sicroEnabled = Boolean(val);
-    this.saveSyncState();
+    this.saveSyncState(true);
     return this.syncState.sicroEnabled;
   }
 
@@ -120,7 +143,7 @@ export class SyncManager {
 
   setMultiEnabled(val) {
     this.syncState.multiEnabled = Boolean(val);
-    this.saveSyncState();
+    this.saveSyncState(true);
     return this.syncState.multiEnabled;
   }
 
@@ -204,7 +227,7 @@ export class SyncManager {
     this.syncState.syncedGroupCodes = {};
     this.syncState.syncedGroupJids = {};
     this.syncState.syncedPvPhones = {};
-    this.saveSyncState();
+    this.saveSyncState(true);
   }
 
   getSummary() {
@@ -266,7 +289,7 @@ export class SyncManager {
       }
     }
 
-    this.saveSyncState();
+    this.saveSyncState(true);
     return {
       botsScanned,
       ...this.getSummary()

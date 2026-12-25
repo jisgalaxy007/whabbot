@@ -388,56 +388,69 @@ class MultiBotCoordinator {
     const batchResults = [];
     let skippedCount = preSkippedCount;
     let limitHits = 0;
+    const inFlightCodes = new Set();
+    const pendingDbWrites = [];
 
-    const waitBotReconnectIfTransient = async (bot, maxWaitMs = 30000) => {
+    const waitBotReconnectIfTransient = async (bot, maxWaitMs = 20000) => {
       if (bot.isConnected || bot.destroyed || this.abortSharedGroups) return bot.isConnected;
       let elapsed = 0;
       while (!bot.isConnected && !bot.destroyed && !this.abortSharedGroups && elapsed < maxWaitMs) {
-        await sleep(1000);
-        elapsed += 1000;
+        await sleep(500);
+        elapsed += 500;
       }
       return bot.isConnected;
     };
 
-    const runWorker = async (bot) => {
-      let attempts = 0;
+    const claimNextFreeItem = () => {
+      while (this.sharedActiveItems.length > 0) {
+        const candidate = this.sharedActiveItems.shift();
+        if (!candidate) return null;
+        this.sharedActiveCodes.delete(candidate.code);
+        if (inFlightCodes.has(candidate.code)) continue;
+        inFlightCodes.add(candidate.code);
+        return candidate;
+      }
+      return null;
+    };
+
+    const queueDbWrite = (promise) => {
+      pendingDbWrites.push(promise.catch(() => {}));
+      if (pendingDbWrites.length > 200) {
+        pendingDbWrites.splice(0, 100);
+      }
+    };
+
+    const runWorkerSlot = async (bot) => {
       while (!this.abortSharedGroups && !bot.destroyed && !bot.queueManager.isScheduledWaitActive()) {
         if (!bot.isConnected) {
           const reconnected = await waitBotReconnectIfTransient(bot);
           if (!reconnected) break;
         }
 
-        if (attempts > 0) {
-          const delayMs = getRandomDelay(config.minDelaySeconds, config.maxDelaySeconds);
-          for (let waited = 0; waited < delayMs; waited += 500) {
-            if (this.abortSharedGroups || this.sharedActiveItems.length === 0 || bot.destroyed) break;
-            await sleep(500);
-          }
-        }
-
-        if (!bot.isConnected) {
-          const reconnected = await waitBotReconnectIfTransient(bot);
-          if (!reconnected) break;
-        }
-
-        if (this.abortSharedGroups || this.sharedActiveItems.length === 0 || !bot.isConnected || bot.destroyed) {
+        if (this.abortSharedGroups || this.sharedActiveItems.length === 0 || !bot.isConnected || bot.destroyed || bot.queueManager.isScheduledWaitActive()) {
           break;
         }
 
-        const item = this.sharedActiveItems.shift();
+        const item = claimNextFreeItem();
         if (!item) break;
-        this.sharedActiveCodes.delete(item.code);
-        attempts++;
 
-        const result = await bot.safeJoinWithSicro(item);
+        let result;
+        try {
+          result = await bot.safeJoinWithSicro(item);
+        } finally {
+          inFlightCodes.delete(item.code);
+        }
         this.sharedActiveStats.processed++;
 
         if (result.skippedSicro) {
           skippedCount++;
-          try { await updateLinkStatus(item.code, 'success', 'SICRO (Outro Bot)', result.reason, 'main'); } catch (e) {}
+          queueDbWrite(updateLinkStatus(item.code, 'success', 'SICRO (Outro Bot)', result.reason, 'main'));
           mainBot.queueManager.markProcessed(item.code, 'success', result.reason, 'SICRO (Outro Bot)');
-        } else if (result.success) {
-          try { await updateLinkStatus(item.code, 'success', result.groupName, `Entrou via ${bot.name}`, 'main'); } catch (e) {}
+          continue; // Zero espera em links já sincronizados
+        }
+
+        if (result.success) {
+          queueDbWrite(updateLinkStatus(item.code, 'success', result.groupName, `Entrou via ${bot.name}`, 'main'));
           mainBot.queueManager.markProcessed(item.code, 'success', `Entrou via ${bot.name}`, result.groupName);
           batchResults.push({
             code: item.code,
@@ -447,17 +460,28 @@ class MultiBotCoordinator {
             groupName: result.groupName,
             botName: bot.name
           });
+
+          const delayMs = getRandomDelay(config.minDelaySeconds ?? 0.5, config.maxDelaySeconds ?? 1.5);
+          if (delayMs > 0 && !this.abortSharedGroups && this.sharedActiveItems.length > 0 && !bot.queueManager.isScheduledWaitActive()) {
+            for (let waited = 0; waited < delayMs; waited += 250) {
+              if (this.abortSharedGroups || this.sharedActiveItems.length === 0 || bot.destroyed || bot.queueManager.isScheduledWaitActive()) break;
+              await sleep(Math.min(250, delayMs - waited));
+            }
+          }
         } else if (result.isRateLimited) {
           limitHits++;
-          // Devolve o item para a fila compartilhada para outros bots continuarem
-          this.sharedActiveItems.unshift(item);
-          this.sharedActiveCodes.add(item.code);
+          if (!this.sharedActiveCodes.has(item.code)) {
+            this.sharedActiveItems.unshift(item);
+            this.sharedActiveCodes.add(item.code);
+          }
 
-          bot.queueManager.scheduleNextBatch(config.rescheduleHours || 2);
-          console.log(`⏳ [${bot.name}] Rate limit (429). Link devolvido para fila; apenas este bot pausou.`);
+          if (!bot.queueManager.isScheduledWaitActive()) {
+            bot.queueManager.scheduleNextBatch(config.rescheduleHours || 2);
+            console.log(`⏳ [${bot.name}] Rate limit (429). Link devolvido para outro bot livre; apenas este bot pausou.`);
+          }
           break;
         } else {
-          try { await updateLinkStatus(item.code, 'failed', '', result.reason, 'main'); } catch (e) {}
+          queueDbWrite(updateLinkStatus(item.code, 'failed', '', result.reason, 'main'));
           mainBot.queueManager.markProcessed(item.code, 'failed', result.reason, result.groupName);
           batchResults.push({
             code: item.code,
@@ -467,13 +491,25 @@ class MultiBotCoordinator {
             groupName: result.groupName,
             botName: bot.name
           });
+          // Zero espera em links inválidos/expirados para manter velocidade máxima
         }
       }
     };
 
+    const concurrencyPerBot = Math.max(1, Math.min(5, Number(config.concurrencyPerBot) || 3));
+    const workerPromises = [];
+    for (const bot of eligibleBots) {
+      for (let slot = 0; slot < concurrencyPerBot; slot++) {
+        workerPromises.push(runWorkerSlot(bot));
+      }
+    }
+
     try {
-      await Promise.all(eligibleBots.map((bot) => runWorker(bot)));
+      await Promise.all(workerPromises);
+      await Promise.allSettled(pendingDbWrites);
     } finally {
+      syncManager.flushSyncState();
+      mainBot.queueManager.flushQueue();
       this.sharedGroupProcessing = false;
       this.sharedActiveItems = [];
       this.sharedActiveCodes.clear();

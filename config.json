@@ -1,7 +1,8 @@
 {
   "prefix": "!entrar",
-  "minDelaySeconds": 10,
-  "maxDelaySeconds": 20,
+  "minDelaySeconds": 0.5,
+  "maxDelaySeconds": 1.5,
+  "concurrencyPerBot": 3,
   "batchLimit": 0,
   "rescheduleHours": 2,
   "adminJids": [],

@@ -16,6 +16,8 @@ export class QueueManager {
     this.queueFilePath = queueFilePath ? path.resolve(queueFilePath) : DEFAULT_QUEUE_FILE;
     this.ensureDataDir();
     this.data = this.loadQueue();
+    this._saveTimer = null;
+    this._dirty = false;
   }
 
   ensureDataDir() {
@@ -41,10 +43,31 @@ export class QueueManager {
     return { ...defaultState, pending: [], history: [] };
   }
 
-  saveQueue() {
+  saveQueue(immediate = false) {
+    this._dirty = true;
+    if (immediate) {
+      this.flushQueue();
+      return;
+    }
+    if (!this._saveTimer) {
+      this._saveTimer = setTimeout(() => {
+        this._saveTimer = null;
+        this.flushQueue();
+      }, 1000);
+      if (this._saveTimer.unref) this._saveTimer.unref();
+    }
+  }
+
+  flushQueue() {
+    if (this._saveTimer) {
+      clearTimeout(this._saveTimer);
+      this._saveTimer = null;
+    }
+    if (!this._dirty) return;
+    this._dirty = false;
     try {
       this.ensureDataDir();
-      fs.writeFileSync(this.queueFilePath, JSON.stringify(this.data, null, 2), 'utf-8');
+      fs.writeFileSync(this.queueFilePath, JSON.stringify(this.data), 'utf-8');
     } catch (err) {
       console.error('[QueueManager] Erro ao salvar queue.json:', err.message);
     }
@@ -76,7 +99,7 @@ export class QueueManager {
       }
     }
 
-    this.saveQueue();
+    this.saveQueue(true);
     return {
       addedCount,
       totalPending: this.data.pending.length
@@ -119,13 +142,13 @@ export class QueueManager {
   scheduleNextBatch(hours = 6) {
     const nextRun = new Date(Date.now() + hours * 60 * 60 * 1000).toISOString();
     this.data.nextScheduledRun = nextRun;
-    this.saveQueue();
+    this.saveQueue(true);
     return nextRun;
   }
 
   clearSchedule() {
     this.data.nextScheduledRun = null;
-    this.saveQueue();
+    this.saveQueue(true);
   }
 
   isScheduledWaitActive() {

@@ -11,10 +11,13 @@ export async function joinGroup(sock, code) {
     const responseJid = await sock.groupAcceptInvite(code);
     let jid = responseJid || '';
 
-    // Se tiver o JID do grupo recém-entrado, busca o nome do grupo via metadata
+    // Busca metadados com timeout curto para não atrasar a entrada no próximo grupo
     if (jid) {
       try {
-        const metadata = await sock.groupMetadata(jid);
+        const metadata = await Promise.race([
+          sock.groupMetadata(jid),
+          new Promise((resolve) => setTimeout(() => resolve(null), 1200))
+        ]);
         if (metadata && metadata.subject) {
           groupName = metadata.subject;
         }
