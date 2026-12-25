@@ -308,6 +308,38 @@ export async function getStats(botId = 'main') {
 }
 
 /**
+ * Retorna contagem real de entradas com sucesso por nome de bot (inclusive na fila compartilhada).
+ */
+export async function getPerBotSuccessCounts() {
+  try {
+    return await executeWithRetry(async () => {
+      const res = await pool.query(
+        `SELECT reason, COUNT(*)::int AS count
+         FROM group_links
+         WHERE status = 'success' AND reason LIKE 'Entrou via %'
+         GROUP BY reason;`
+      );
+      const map = {};
+      for (const row of res.rows) {
+        const botName = String(row.reason || '').replace(/^Entrou via\s+/i, '').trim();
+        if (botName) map[botName] = (map[botName] || 0) + (row.count || 0);
+      }
+      return map;
+    });
+  } catch (err) {
+    const local = loadLocalQueue('main');
+    const map = {};
+    for (const h of local.history || []) {
+      if (h.status === 'success' && typeof h.reason === 'string' && h.reason.startsWith('Entrou via ')) {
+        const botName = h.reason.replace(/^Entrou via\s+/i, '').trim();
+        if (botName) map[botName] = (map[botName] || 0) + 1;
+      }
+    }
+    return map;
+  }
+}
+
+/**
  * Remove todos os links de um bot específico.
  */
 export async function deleteAllLinks(botId = 'main') {

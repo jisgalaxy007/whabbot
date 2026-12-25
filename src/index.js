@@ -19,7 +19,8 @@ import {
   updateLinkStatus,
   deleteAllLinks,
   getAllLinks,
-  getStats
+  getStats,
+  getPerBotSuccessCounts
 } from './database.js';
 import { generateReport } from './reportManager.js';
 import { SyncManager } from './syncManager.js';
@@ -388,15 +389,35 @@ class MultiBotCoordinator {
     let skippedCount = preSkippedCount;
     let limitHits = 0;
 
+    const waitBotReconnectIfTransient = async (bot, maxWaitMs = 30000) => {
+      if (bot.isConnected || bot.destroyed || this.abortSharedGroups) return bot.isConnected;
+      let elapsed = 0;
+      while (!bot.isConnected && !bot.destroyed && !this.abortSharedGroups && elapsed < maxWaitMs) {
+        await sleep(1000);
+        elapsed += 1000;
+      }
+      return bot.isConnected;
+    };
+
     const runWorker = async (bot) => {
       let attempts = 0;
-      while (!this.abortSharedGroups && !bot.destroyed && bot.isConnected && !bot.queueManager.isScheduledWaitActive()) {
+      while (!this.abortSharedGroups && !bot.destroyed && !bot.queueManager.isScheduledWaitActive()) {
+        if (!bot.isConnected) {
+          const reconnected = await waitBotReconnectIfTransient(bot);
+          if (!reconnected) break;
+        }
+
         if (attempts > 0) {
           const delayMs = getRandomDelay(config.minDelaySeconds, config.maxDelaySeconds);
           for (let waited = 0; waited < delayMs; waited += 500) {
-            if (this.abortSharedGroups || this.sharedActiveItems.length === 0 || !bot.isConnected || bot.destroyed) break;
+            if (this.abortSharedGroups || this.sharedActiveItems.length === 0 || bot.destroyed) break;
             await sleep(500);
           }
+        }
+
+        if (!bot.isConnected) {
+          const reconnected = await waitBotReconnectIfTransient(bot);
+          if (!reconnected) break;
         }
 
         if (this.abortSharedGroups || this.sharedActiveItems.length === 0 || !bot.isConnected || bot.destroyed) {
@@ -990,13 +1011,49 @@ const server = http.createServer(async (req, res) => {
     // GET /api/status
     if (pathname === '/api/status' && method === 'GET') {
       const bots = coordinator.getBots();
+      const perBotJoined = await getPerBotSuccessCounts().catch(() => ({}));
+      const isSharedMode = syncManager.isSicroEnabled() || syncManager.isMultiEnabled();
+
+      const sicroCountsByBotId = {};
+      for (const entry of Object.values(syncManager.syncState.syncedGroupCodes || {})) {
+        const bid = entry?.botId;
+        if (!bid) continue;
+        if (!sicroCountsByBotId[bid]) sicroCountsByBotId[bid] = { codes: 0, jids: 0 };
+        sicroCountsByBotId[bid].codes++;
+      }
+      for (const entry of Object.values(syncManager.syncState.syncedGroupJids || {})) {
+        const bid = entry?.botId;
+        if (!bid) continue;
+        if (!sicroCountsByBotId[bid]) sicroCountsByBotId[bid] = { codes: 0, jids: 0 };
+        sicroCountsByBotId[bid].jids++;
+      }
+
+      let mainStats = { total: 0, pending: 0, success: 0, failed: 0, rate_limited: 0 };
+      try { mainStats = await getStats('main'); } catch (e) {
+        const p = mainBot.queueManager.getPendingItems().length;
+        mainStats = { total: p, pending: p, success: 0, failed: 0, rate_limited: 0 };
+      }
+
       const botsPayload = await Promise.all(
         bots.map(async (b) => {
-          let bStats = { total: 0, pending: 0, success: 0, failed: 0, rate_limited: 0 };
-          try { bStats = await getStats(b.id); } catch (e) {
-            const p = b.queueManager.getPendingItems().length;
-            bStats = { total: p, pending: p, success: 0, failed: 0, rate_limited: 0 };
+          let bStats = b.id === 'main' ? { ...mainStats } : { total: 0, pending: 0, success: 0, failed: 0, rate_limited: 0 };
+          if (b.id !== 'main') {
+            try { bStats = await getStats(b.id); } catch (e) {
+              const p = b.queueManager.getPendingItems().length;
+              bStats = { total: p, pending: p, success: 0, failed: 0, rate_limited: 0 };
+            }
           }
+          const sharedJoined = Number(perBotJoined[b.name] || 0);
+          const sicroInfo = sicroCountsByBotId[b.id] || { codes: 0, jids: 0 };
+          if (b.id !== 'main') {
+            bStats.success = Math.max(bStats.success || 0, sharedJoined, sicroInfo.codes);
+            if (isSharedMode) {
+              bStats.pending = mainStats.pending;
+            }
+          }
+          bStats.joinedViaShared = sharedJoined;
+          bStats.sicroJids = sicroInfo.jids;
+
           const qrUrl = await getQrDataUrlCached(b);
           return {
             id: b.id,
@@ -1006,6 +1063,8 @@ const server = http.createServer(async (req, res) => {
             qrStopped: Boolean(b.qrStopped),
             qrCycleCount: b.qrCycleCount || 0,
             maxQrCycles: b.maxQrCycles || 2,
+            isPausedWait: b.queueManager.isScheduledWaitActive(),
+            nextScheduledRun: b.queueManager.getNextScheduledRun(),
             phoneNumber: b.phoneNumber,
             ownerNumbers: b.ownerNumbers,
             autoRespMode: b.autoRespMode,

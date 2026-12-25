@@ -1369,7 +1369,30 @@ export class BotInstance {
   }
 
   async checkScheduledHybridQueue() {
-    if (this.isProcessing || !this.rdbModeEnabled || !this.isConnected) return;
+    if (!this.rdbModeEnabled || !this.isConnected) return;
+
+    // No Bot Principal com SICRO ou MULTI ativo, retoma a fila compartilhada mesmo sem rdbTargetJid (ex: envio via web/API)
+    if (this.isMain && (this.syncManager.isSicroEnabled() || this.syncManager.isMultiEnabled())) {
+      if (this.coordinator?.sharedGroupProcessing) return;
+      let pendingCount = 0;
+      try {
+        pendingCount = await getPendingCount('main');
+      } catch (e) {
+        pendingCount = this.queueManager.getPendingItems().length;
+      }
+      if (pendingCount === 0) return;
+
+      const hasAvailableBot = this.coordinator
+        .getConnectedBots()
+        .some((b) => !b.queueManager.isScheduledWaitActive());
+
+      if (hasAvailableBot) {
+        await this.coordinator.runSharedGroupQueueFromDb(this.rdbTargetJid || null);
+      }
+      return;
+    }
+
+    if (this.isProcessing) return;
     let pendingCount = 0;
     try {
       pendingCount = await getPendingCount(this.id);

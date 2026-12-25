@@ -488,7 +488,7 @@ export function renderDashboardHtml({
         return;
       }
 
-      const hash = secondary.map(b => [b.id, b.isConnected, b.qrStopped, b.latestPairingCode || '', b.phoneNumber, (b.ownerNumbers || []).join(','), b.latestQR ? b.latestQR.slice(0, 32) : '', b.autoRespMode, b.stats?.pending, b.stats?.success].join('|')).join('||');
+      const hash = secondary.map(b => [b.id, b.isConnected, b.qrStopped, b.isPausedWait, b.latestPairingCode || '', b.phoneNumber, (b.ownerNumbers || []).join(','), b.latestQR ? b.latestQR.slice(0, 32) : '', b.autoRespMode, b.stats?.pending, b.stats?.success, b.stats?.joinedViaShared || 0].join('|')).join('||');
       if (container.dataset.hash === hash) return;
       container.dataset.hash = hash;
 
@@ -498,6 +498,10 @@ export function renderDashboardHtml({
           : (b.qrStopped
               ? '<span class="badge badge-warning">⏸️ QR Expirado (Pausado)</span>'
               : (b.latestQR ? '<span class="badge badge-warning">🟡 Aguardando QR</span>' : '<span class="badge badge-info">⏳ Conectando...</span>'));
+
+        const pauseNote = b.isPausedWait && b.nextScheduledRun
+          ? '<div style="font-size:0.74rem;color:var(--wa-yellow);">⏳ Pausa limite 429 até ' + new Date(b.nextScheduledRun).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) + '</div>'
+          : '';
 
         const pairingHtml = (!b.isConnected && b.latestPairingCode)
           ? '<div style="text-align:center;background:var(--wa-panel);border:1px dashed var(--wa-green);border-radius:8px;padding:8px;"><div style="font-size:0.72rem;color:var(--wa-text-muted);">Código de Pareamento:</div><div style="font-size:1.25rem;font-weight:800;letter-spacing:4px;color:var(--wa-green);font-family:monospace;">' + b.latestPairingCode + '</div></div>'
@@ -518,8 +522,9 @@ export function renderDashboardHtml({
           qrHtml +
           pairingHtml +
           '<div style="font-size:0.78rem;color:var(--wa-text-muted);">' +
-            'Grupos fila: <b>' + (b.stats?.pending || 0) + '</b> pend. / <b style="color:#25d366;">' + (b.stats?.success || 0) + '</b> ok • AutoResp: <b>' + (b.autoRespMode || 'off').toUpperCase() + '</b>' +
+            'Fila: <b>' + (b.stats?.pending || 0) + '</b> pend. • Entrou: <b style="color:#25d366;">' + (b.stats?.success || 0) + '</b> • AutoResp: <b>' + (b.autoRespMode || 'off').toUpperCase() + '</b>' +
           '</div>' +
+          pauseNote +
           '<div style="display:flex;gap:6px;align-items:center;">' +
             '<input id="owner-input-' + b.id + '" type="text" value="' + ownerVal + '" placeholder="Dono PV (ex: 25884...)" style="flex:1;background:var(--wa-panel);border:1px solid var(--wa-border);color:var(--wa-text);padding:6px 9px;border-radius:6px;font-size:0.8rem;outline:none;">' +
             '<button type="button" class="btn-sec" style="padding:6px 10px;font-size:0.78rem;" onclick="saveBotOwner(\\'' + b.id + '\\')">💾 Dono</button>' +
